@@ -1,5 +1,12 @@
 # basekernel log
 
+## 2026-12-09 - M7B Shell 🎉👋
+
+A lot of this written by hand for fun, so no sloppy log entry for this one...
+
+- Made a global allocator. So userland can now use Vec, String, etc.
+- Simple command parsing
+
 ## 2026-12-09 — M7a done: WASM userland (no shell yet)
 
 **Result.** Real Rust programs compiled with `rustc --target wasm32-unknown-unknown`
@@ -10,6 +17,7 @@ zero ELFs at runtime. `scripts/test.sh` now has 34 checks, all passing across
 EL1 and EL2 boots with zero QEMU guest errors and zero frame/heap leaks.
 
 How it works:
+
 - **Single immutable EL0 runtime (`user/wasmrt/`)**:
   - Standalone `#![no_std]`, `#![no_main]`, zero-crate Rust binary linked at
     `USER_CODE_BASE` (`0x0040_0000`) with page-aligned `.text` (`23 KiB`),
@@ -53,6 +61,7 @@ How it works:
     and `SYS_UPTIME`.
 
 New checks in `scripts/test.sh` (4 checks, 34 total):
+
 - `m7-wasm-hello-el1`/`-el2`: runs two `hello.wasm` and one `compute.wasm`
   (recursion, `i64` math, `br_table`, `call_indirect`, `memory.grow`)
   concurrently, verifying output and exact zero frame/heap leaks on exit.
@@ -66,6 +75,7 @@ New checks in `scripts/test.sh` (4 checks, 34 total):
   `hello.wasm` finishes and all frames are reclaimed.
 
 **Bugs injected to confirm the tests catch them (and prove two-ring defense).**
+
 - Disable `mem_ea` bounds check inside `wasmrt/src/exec.rs`: `oob.wasm`
   immediately hit the **Ring-2 hardware MMU guard** (`ESR 0x92000007`, EL0
   read translation fault level 3 at `FAR 0x20010012`) and was killed by EL1
@@ -75,14 +85,15 @@ New checks in `scripts/test.sh` (4 checks, 34 total):
   immediately (`spawner.wasm` exited `1`).
 
 **Decisions.**
-- *Zero `.data` in `wasmrt`:* making `HostFn::Write = 0`, `ValType::I32 = 0`,
+
+- _Zero `.data` in `wasmrt`:_ making `HostFn::Write = 0`, `ValType::I32 = 0`,
   `LabelKind::Function = 0`, and storing `func_idx + 1` in `Vm::table` keeps
   all ~115 KiB of `MODULE` and `VM` in `.bss`, shrinking `wasmrt_data.bin`
   from 115 KiB to 0 bytes.
-- *Shared read-only runtime frames:* `AddressSpace::map_shared_pages` maps
+- _Shared read-only runtime frames:_ `AddressSpace::map_shared_pages` maps
   `wasmrt`'s `.text` and `.rodata` without adding them to `owned_frames`, so
   all WASM processes share one 28 KiB physical copy of the interpreter.
-- *`-C link-arg=-zstack-size=16384 --strip-all` for `.wasm` apps:* Rust's
+- _`-C link-arg=-zstack-size=16384 --strip-all` for `.wasm` apps:_ Rust's
   default 1 MiB WASM stack would require 16 WASM pages per app; 16 KiB keeps
   each `.wasm` app to 1 initial 64 KiB page and 69 B–3.3 KiB on disk.
 
@@ -95,6 +106,7 @@ full frame/heap reclamation. `scripts/test.sh` now has 30 checks (all passing
 on EL1 and EL2 boots, zero QEMU guest errors).
 
 How it works:
+
 - **Entering EL0** (`arch/user.S`, `enter_user`): masks IRQs (`msr daifset, #2`),
   resets `SP_EL1` to the top of the thread's 16 KiB kernel stack, programs
   `ELR_EL1 = entry_pc`, `SP_EL0 = USER_STACK_TOP`, `SPSR_EL1 = EL0t` (`0`,
@@ -105,7 +117,7 @@ How it works:
     `ESR_EL1` and `FAR_EL1` immediately while IRQs are still masked. For
     `svc #0` (`EC = 0x15`, `ISS = 0`), it unmasks IRQs, dispatches to
     `syscall::dispatch`, and masks IRQs before returning to `exception_return`.
-    (`ELR_EL1` already points to the instruction *after* `SVC`, unlike `BRK`.)
+    (`ELR_EL1` already points to the instruction _after_ `SVC`, unlike `BRK`.)
     Any other EL0 synchronous exception prints the fault report via
     `console::unlocked()` and kills the offending process without disturbing
     the kernel or other processes.
@@ -152,6 +164,7 @@ How it works:
   `user_bad_syscalls`, and `user_cap_denied`.
 
 New checks in `scripts/test.sh` (6 checks, 30 total):
+
 - `m6-user-el1`/`-el2`: soils 16 recycled frames with `0xAA`, runs two
   `user_worker` processes concurrently. Verifies `x1`–`x30 == 0` on entry,
   `getpid`, zeroed data frames, `write`, `yield`, `sleep`, separate `TTBR0_EL1`
@@ -170,12 +183,13 @@ New checks in `scripts/test.sh` (6 checks, 30 total):
   refusing `USER_TEXT`.
 
 **Bugs injected to confirm the tests catch them.**
+
 - `alloc` instead of `alloc_zeroed` for user frames: `m6-user` fails with
   `Exited(12)` (dirty `0xAA` byte seen in `USER_DATA_BASE`).
 - Skip zeroing `x3` in `enter_user` (leaking `kernel_stack_top`): `m6-user`
   fails with `Exited(10)` (entry register-leak check).
 - Drop `DESC_UXN` from `USER_DATA`: `m6-user-fault` fails (`exec-stack was not
-  killed: Exited(99)` — it ran the `RET` on its stack).
+killed: Exited(99)` — it ran the `RET` on its stack).
 - Drop `user_va >= USER_ADDR_LIMIT` in `validate_user_range`: `m6-user-caps`
   fails with `Exited(7)` (and prints 4 bytes of user code!) because
   `Tables::translate` only indexes bits `[47:0]` and aliased
@@ -184,19 +198,20 @@ New checks in `scripts/test.sh` (6 checks, 30 total):
   prints `A` and exits `1` instead of getting `EPERM`).
 
 **Decisions.**
-- *Security-first two-ring roadmap for M7:* instead of an ELF loader and native
+
+- _Security-first two-ring roadmap for M7:_ instead of an ELF loader and native
   userland, M7 will run a single immutable (`r-x`) zero-JIT WASM interpreter in
   EL0 with every user program stored as `.wasm`. EL1 stays a tiny TCB (no
   untrusted bytecode or ELF parser in EL1); hardware EL0 + capabilities contain
   runtime bugs while WASM CFI/sandboxing contains application bugs.
-- *Unbox `Start` before `enter_user`:* `thread_start` unboxes `Start::User`
+- _Unbox `Start` before `enter_user`:_ `thread_start` unboxes `Start::User`
   before calling `enter_user` (which resets `SP_EL1` and never returns) so no
   `Box` or `Arc<Process>` leaks on the discarded stack.
-- *Don't print stale `FAR_EL1` on non-abort kills:* `mrs sctlr_el1` from EL0
+- _Don't print stale `FAR_EL1` on non-abort kills:_ `mrs sctlr_el1` from EL0
   traps as `EC = 0x00`, which leaves `FAR_EL1` holding the previous abort's
   address; the kill summary prints `FAR` only for aborts and PC alignment
   faults with `FnV = 0`.
-- *8-bit ASIDs (`1..=255`):* works unconditionally on every ARMv8-A CPU without
+- _8-bit ASIDs (`1..=255`):_ works unconditionally on every ARMv8-A CPU without
   probing `ID_AA64MMFR0_EL1.ASIDBits`, and avoids full TLB flushes on context
   switches (`TLBI ASIDE1` only when an address space is destroyed).
 
@@ -221,6 +236,7 @@ test=threads: interleaved by 18 preemptions, registers intact
 including boot.
 
 How it works:
+
 - **`context_switch(old, new)`** (`arch/switch.S`) stores x19–x28, x29, x30
   and SP in `*old`, loads them from `*new`, does a CLREX and RETs into the
   new thread. Offsets come from `sched::thread::Context` (const operands
@@ -249,6 +265,7 @@ How it works:
   doesn't hold the CPU.
 
 `scripts/test.sh` has 24 checks (about 8 s). New ones:
+
 - `m5-threads-el1`/`-el2`: three threads that never yield. The kernel asserts
   each thread's first line came before every other thread's last, which is
   impossible without preemption. While spinning, each holds known values in
@@ -263,6 +280,7 @@ How it works:
   "same as before, one block".
 
 **Bugs injected to confirm the tests catch them.**
+
 - Switch threads before the EOI: `m5-threads` hangs. While the first thread
   is switched out mid-handler, the GIC holds back the next tick.
 - New threads start with IRQs masked: hangs (no ticks), and `m5-switch`
@@ -288,19 +306,21 @@ How it works:
   happens to be there.
 
 **Decisions.**
-- *Time slice = one tick (10 ms).* Simplest round robin; every tick switches
+
+- _Time slice = one tick (10 ms)._ Simplest round robin; every tick switches
   if anything else is ready.
-- *Closures for threads* (`spawn(name, move || ...)`), boxed twice so one
+- _Closures for threads_ (`spawn(name, move || ...)`), boxed twice so one
   register carries the pointer through the trampoline.
-- *`join` polls once a tick* instead of keeping wait queues. Fine for tests;
+- _`join` polls once a tick_ instead of keeping wait queues. Fine for tests;
   real blocking (wait queues) can come when something needs it.
-- *The idle thread is not in the run queue*, so a yield with nothing else
+- _The idle thread is not in the run queue_, so a yield with nothing else
   ready is a no-op rather than a switch to idle and back.
-- *CLREX in context_switch*: a thread interrupted between LDXR and STXR
+- _CLREX in context_switch_: a thread interrupted between LDXR and STXR
   must not have its reservation completed by another thread's STXR. QEMU
   can't show the difference.
 
 **Known limits.**
+
 - Single core only. With SMP, another core could pick up the old thread
   between the lock being dropped and `context_switch` saving it. That needs
   a handover (keep the lock across the switch, or an "on CPU" flag), plus
@@ -323,6 +343,7 @@ mm: heap 4096 KiB, 31371 frames free; running at pc 0xffff000040109110, sp 0xfff
 ```
 
 How it works:
+
 1. **linker.ld** links the kernel at `KERNEL_VIRT_OFFSET` (0xffff_0000_0000_0000)
    plus its physical address, with `AT(...)` giving each section its physical
    load address. The ELF entry is `_start_phys` (0x4010_0000), and QEMU loads
@@ -334,7 +355,7 @@ How it works:
    ID_AA64MMFR0_EL1.PARange via BFI), and TTBR0 = TTBR1 = `boot_l0`. Then
    TLBI VMALLE1 + DSB NSH + ISB, and SCTLR_EL1 |= M, C, I, followed by ISB,
    IC IALLU, DSB, ISB. It jumps to the upper half with `ldr x0, =upper_half;
-   br x0`, then sets SP, VBAR_EL1 and zeroes BSS there.
+br x0`, then sets SP, VBAR_EL1 and zeroes BSS there.
 3. **The boot tables are static data** in `.rodata.boot_tables`, filled in
    by the linker: `boot_l0[0]` points to `boot_l1`, whose entry 0 maps 0–1 GB
    as a Device block and entry 1 maps 1–2 GB (RAM) as a Normal block. The
@@ -361,6 +382,7 @@ How it works:
 L0. With `-m 1G` it is 519, with 3 GiB 1545 (0.7 s to boot).
 
 `scripts/test.sh` has 21 checks (about 7 s). These are new:
+
 - `m4-upper-el1`/`-el2`: RAM from the device tree, PC and SP in the upper
   half once the identity map is gone, and the timer still works.
 - `m4-ram`: `-m 1G` gives 1024 MiB, so the size really comes from the
@@ -386,6 +408,7 @@ tree magic number". The QEMU monitor with `-S` showed zeros at 0x4000_0000,
 and `info roms` listed no `dtb` blob at all.
 
 I probed with one-segment ELFs at three load addresses:
+
 - 0x4008_0000: no DTB.
 - 0x4010_0000: DTB at 0x4000_0000, `size=0x100000`.
 - 0x4020_0000: DTB at 0x4000_0000, `size=0x100000`.
@@ -400,6 +423,7 @@ a segment at 0x20_0000, which changed QEMU's placement logic. Use `-T` with
 an explicit SECTIONS for such probes.)
 
 **Bugs injected to confirm the tests catch them.**
+
 - Access flag missing on RAM mappings: all 21 checks hang. The first access
   through the new tables faults, and so does fetching the vector table.
 - Text mapped writable: only `m4-text` fails.
@@ -413,10 +437,10 @@ an explicit SECTIONS for such probes.)
   translations, which are writable and executable**, so the permission
   faults never come.
 - **Not caught, and not catchable on QEMU:**
-  - *TCR_EL1.TG1 = 0b00* (writing TG1 with TG0's 4 KB encoding). The
+  - _TCR_EL1.TG1 = 0b00_ (writing TG1 with TG0's 4 KB encoding). The
     reserved value means "an IMPLEMENTATION DEFINED supported granule", and
     QEMU picks 4 KB, so it works. Real hardware need not.
-  - *No TLB flush between break and make.* QEMU doesn't model TLB conflict
+  - _No TLB flush between break and make._ QEMU doesn't model TLB conflict
     aborts, and the later flush fixes the end state.
   - Missing cache maintenance (`ic iallu`, DSB before a table switch) is
     invisible too: QEMU has no caches.
@@ -424,31 +448,33 @@ an explicit SECTIONS for such probes.)
   These sequences follow the architecture, not what QEMU tolerates.
 
 **Decisions.**
-- *The temporary boot tables are assembly data, not Rust code.* Compiled
+
+- _The temporary boot tables are assembly data, not Rust code._ Compiled
   Rust holds absolute upper-half addresses (vtables, string pointers in
   `fmt::Arguments`), so no Rust may run before the MMU is on and the kernel
   is in the upper half. Static tables need no code to build, no zeroing and
   no cache maintenance with the MMU off. The real tables are still built in
   Rust, as planned.
-- *One offset for everything:* the kernel image and all of RAM and the
+- _One offset for everything:_ the kernel image and all of RAM and the
   devices sit at physical + 0xffff_0000_0000_0000. The kernel image is part
   of the RAM mapping. `mm::phys_to_virt` is the only translation.
-- *BSS is zeroed after the MMU is on*, through the cache, so a stale cache
+- _BSS is zeroed after the MMU is on_, through the cache, so a stale cache
   line can't hide the zeroes.
-- *4 KB pages only*, no 2 MB blocks: one code path, and permissions can
+- _4 KB pages only_, no 2 MB blocks: one code path, and permissions can
   change at any page. It costs 0.2 % of RAM in tables (each 4 KB level 3
   table maps 2 MB), and 3 GiB still boots in 0.7 s.
-- *A fixed 4 MiB heap* after the image. Growing it would mean mapping pages
+- _A fixed 4 MiB heap_ after the image. Growing it would mean mapping pages
   into a heap range at run time; not needed yet.
-- *The frame allocator can free* (an intrusive LIFO list), which M6 will
+- _The frame allocator can free_ (an intrusive LIFO list), which M6 will
   need for process memory. It is small and tested now.
-- *The null test uses inline `ldr`*: in debug builds `read_volatile(null)`
+- _The null test uses inline `ldr`_: in debug builds `read_volatile(null)`
   is caught by Rust's own precondition check and panics before any load.
-- *`replace_kernel_tables` flushes with `tlbi vmalle1` (this core only).*
+- _`replace_kernel_tables` flushes with `tlbi vmalle1` (this core only)._
   The secondary cores are off. With SMP, changes to shared tables need the
   broadcast `vmalle1is` and `dsb ish`.
 
 **Known limits.**
+
 - No guard page under the boot stack. An overflow would also recurse in the
   exception handler, which pushes onto the same stack. Both want a separate
   exception stack; that waits until it is needed.
@@ -475,6 +501,7 @@ new line and backspace erasing. Typing `hi therx`, DEL, `e`, CR came back as
 guest errors.
 
 How the pieces fit:
+
 - **GICv2** (`drivers/gic.rs`): PMR = 0xff, CPU interface and distributor
   enabled for Group 0. Timer (ID 30) and UART (ID 33) are enabled at
   priority 0x80, and the UART is targeted at core 0.
@@ -490,26 +517,29 @@ How the pieces fit:
   `mrs`/`msr daif` to save and restore.
 
 `scripts/test.sh` now has twelve checks (about 6 s):
+
 - `m3-uptime-el1` / `-el2`: `uptime 1s` and `2s`, and at least 2 s of real
   time.
 - `m3-echo`: types `hello\r` one second in.
 - `m3-lock`: holding a SpinLock masks IRQs, and dropping it unmasks them.
 
 **Bugs injected to confirm the tests catch them.**
-1. *SpinLock without masking* (DAIFSet removed): `m3-lock` panics.
-2. *No EOI*: the first IRQ stays active in the GIC. The CPU interface's
+
+1. _SpinLock without masking_ (DAIFSet removed): `m3-lock` panics.
+2. _No EOI_: the first IRQ stays active in the GIC. The CPU interface's
    running priority stays at 0x80, so nothing of equal priority (all our
    interrupts) is signalled again, and uptime and echo both hang.
-3. *Timer deadline not moved*: an **interrupt storm**, 80,802 IRQs in 1 s
+3. _Timer deadline not moved_: an **interrupt storm**, 80,802 IRQs in 1 s
    under `-d int` instead of 100. The line stays raised, every ERET takes
    the IRQ again at once, and the main loop never runs an instruction
    (livelock). I had expected the "too fast" check to catch it; it is caught
    as a hang instead.
-4. *CNTHCTL_EL2 left 0*: on EL2 entry, EL1's first timer register access
+4. _CNTHCTL_EL2 left 0_: on EL2 entry, EL1's first timer register access
    traps to EL2, whose vector table is the garbage at VBAR_EL2 = 0.
    `m1-el2` and `m3-uptime-el2` hang. This is why M1 set EL1PCEN/EL1PCTEN.
 
 **Findings.**
+
 - CNTFRQ_EL0 is 62.5 MHz on `-cpu cortex-a72`, so a tick is 625 000
   counts.
 - QEMU's `virt` GIC has no Security Extensions, so everything starts in
@@ -520,28 +550,30 @@ How the pieces fit:
   ID 30.
 
 **Decisions.**
-- *SpinLock always masks IRQs* (save DAIF, mask, take; release, restore).
+
+- _SpinLock always masks IRQs_ (save DAIF, mask, take; release, restore).
   The plan listed this for M5, but the UART handler takes the console lock,
   so AGENTS.md's M3 rule needs it now. One lock type means the wrong one
   can't be picked. The guard is `!Send`, because its saved DAIF belongs to
   this core. PLAN.md's M5 line is updated.
-- *IRQs save the full trap frame* like every other exception. It costs a
+- _IRQs save the full trap frame_ like every other exception. It costs a
   few stores, and M5's preemption will switch threads from the timer IRQ
   using that frame.
-- *Echo happens in the IRQ handler*, and the uptime line in the main loop.
+- _Echo happens in the IRQ handler_, and the uptime line in the main loop.
   So the console lock is taken in both contexts, the case the masking
   exists for.
-- *Timer writes are followed by ISB* (the `write_sysreg_fn!` macro), so the
+- _Timer writes are followed by ISB_ (the `write_sysreg_fn!` macro), so the
   new deadline has lowered the interrupt line before the EOI. The handler
   also checks CNTP_CTL.ISTATUS and ignores an IRQ without it.
-- *The panic handler masks IRQs first*, so handlers can't print into a
+- _The panic handler masks IRQs first_, so handlers can't print into a
   report.
-- *Tests run after `interrupts::init`*, and the kernel exits after them. A
+- _Tests run after `interrupts::init`_, and the kernel exits after them. A
   plain boot runs forever, so the M1 checks pass `test=boot`.
-- *Main loop: WFI, then check.* An IRQ landing between the check and WFI
+- _Main loop: WFI, then check._ An IRQ landing between the check and WFI
   costs at most one tick (10 ms) of delay, not a lost wake-up.
 
 **Known limits.**
+
 - Echo and uptime lines interleave: typing across a second boundary splits
   the input around `uptime Ns`. A line editor belongs with the shell (M7).
 - The echo test relies on a 1 s delay before typing. The UART is ready
@@ -561,6 +593,7 @@ anything else panics. `scripts/test.sh` runs `m2-brk` and `m2-unmapped` once
 entering at EL1 and once at EL2, eight checks in all, under 0.5 s.
 
 **Checked against the disassembly.**
+
 - BRK: ELR `0x400857e8` is `brk #0x2a`, and execution resumed at
   `0x400857ec`, the `mov x8, #1` after it. ESR `0xf200002a`: EC `0x3c`,
   IL = 1, immediate `0x2a`.
@@ -569,48 +602,52 @@ entering at EL1 and once at EL2, eight checks in all, under 0.5 s.
   DFSC `0x10`.
 
 **Findings.**
-- *With the MMU off, QEMU turns an access to an unassigned physical address
-  into a synchronous external abort* (DFSC `0x10`), with FAR_EL1 valid.
+
+- _With the MMU off, QEMU turns an access to an unassigned physical address
+  into a synchronous external abort_ (DFSC `0x10`), with FAR_EL1 valid.
   `0x0b00_0000`, between the virtio-mmio slots and the platform bus at
   `0x0c00_0000`, has nothing behind it in any `virt` configuration. It is
   `platform::UNASSIGNED_ADDR`. Address 0 would not fault: it is flash.
-- *The `.org` slot guard works.* Six extra NOPs per slot fail the build with
+- _The `.org` slot guard works._ Six extra NOPs per slot fail the build with
   `invalid .org offset '128' (at offset '132')`. A closing `.org 16 * 0x80`
   guards slot 15 and makes the table exactly 2 KB, so `exception_return`
   starts at +0x800.
-- *An EL2 entry leaves exceptions at EL1 on QEMU*, because QEMU resets
+- _An EL2 entry leaves exceptions at EL1 on QEMU_, because QEMU resets
   MDCR_EL2 to 0. boot.S does not set MDCR_EL2. On real hardware TDE might not
   be 0, which would send BRK to EL2. Setting it properly also means copying
   PMCR_EL0.N into MDCR_EL2.HPMN for the performance counters, so it waits
   until it matters.
 
 **Bugs injected to confirm the tests catch them.**
+
 - No `elr += 4`: the BRK traps forever and the check times out.
 - `elr += 8`: "the instruction after BRK did not run".
 - Restore with `ldp x9, x8`: "registers changed across the exception". x9
   came back as 0, x8's saved value.
 
 **Decisions.**
-- *Full save in every slot* (27 of the 32 instructions) rather than a tiny
+
+- _Full save in every slot_ (27 of the 32 instructions) rather than a tiny
   stub that branches to shared code. Each slot is self-contained and easy to
   read in a disassembly. `.org` catches overflow at build time.
-- *The handler gets the slot number* (`mov x1, #slot`) rather than one Rust
+- _The handler gets the slot number_ (`mov x1, #slot`) rather than one Rust
   function per slot. `slot / 4` is the origin and `slot % 4` the kind.
-- *Frame offsets come from Rust* via `offset_of!`/`size_of` as `const`
+- _Frame offsets come from Rust_ via `offset_of!`/`size_of` as `const`
   operands, with compile-time assertions that `x` is at offset 0 (the STP
   pairs assume it) and that the size is a multiple of 16.
-- *Reports use `console::unlocked()`*, like the panic handler. A synchronous
+- _Reports use `console::unlocked()`_, like the panic handler. A synchronous
   exception can't be masked, so it can arrive while this core holds the
   console lock. Rule from here on: code on a synchronous exception path must
   not take a lock the interrupted code might hold.
-- *Fatal exceptions panic* after the report. That gives one stopping path and
+- _Fatal exceptions panic_ after the report. That gives one stopping path and
   exit status 101.
-- *ESR is decoded only for synchronous exceptions and SError* (IRQ and FIQ
-  don't update it). *FAR is printed only for aborts and PC alignment faults*,
+- _ESR is decoded only for synchronous exceptions and SError_ (IRQ and FIQ
+  don't update it). _FAR is printed only for aborts and PC alignment faults_,
   and not when ISS.FnV says it is invalid.
-- *Tests moved to `src/selftest.rs`*; the panic check now greps that file.
+- _Tests moved to `src/selftest.rs`_; the panic check now greps that file.
 
 **Known limits.**
+
 - Handlers run on the interrupted code's stack (SP_EL1). A fault caused by a
   stack overflow would fault again while pushing the frame, and loop. A
   separate exception stack belongs with threads (M5).
@@ -623,6 +660,7 @@ entering at EL1 and once at EL2, eight checks in all, under 0.5 s.
 EL1`, then QEMU exits with status 0. The EL in "Hello" is read from CurrentEL
 at run time, so it shows where Rust really runs. `scripts/test.sh` has four
 checks:
+
 - `m1-el1`: default boot.
 - `m1-el2`: `virtualization=on`, which prints `entered at EL2`, then
   `Hello from EL1`.
@@ -636,58 +674,61 @@ gone, because `_start` no longer prints it. The hello checks cover the same
 ground.
 
 **Bugs injected to confirm the tests catch them.**
-- *Writing 0 to HCR_EL2 (RW clear)* makes `m1-el2` hang. `-d int` explains it:
-  SPSR_EL2 asks for AArch64 EL1, but RW = 0 says EL1 is AArch32. That makes
-  the ERET an *illegal exception return*. The CPU stays at EL2 and sets
+
+- _Writing 0 to HCR_EL2 (RW clear)_ makes `m1-el2` hang. `-d int` explains it:
+  SPSR*EL2 asks for AArch64 EL1, but RW = 0 says EL1 is AArch32. That makes
+  the ERET an \_illegal exception return*. The CPU stays at EL2 and sets
   PSTATE.IL (bit 20 of the saved SPSR `0x1003c9`). The next instruction
   raises ESR EC `0x0E`, "Illegal Execution state", and jumps to VBAR_EL2 +
   0x200 = `0x200`. Useful to recognise in M2.
-- *Skipping `console::init()`* fails every check with QEMU's
+- _Skipping `console::init()`_ fails every check with QEMU's
   `PL011 data written to disabled UART`.
 
 **Findings.**
-- *With `-smp`, secondary cores do not enter `_start` on QEMU virt.* This
+
+- _With `-smp`, secondary cores do not enter `_start` on QEMU virt._ This
   contradicts AGENTS.md. An `-smp 4` boot of the M0 kernel printed one `!`,
   not four. The device tree has a `psci` node with `method = "hvc"`: QEMU
   emulates PSCI firmware, and cores 1 to 3 start powered off until someone
   calls PSCI `CPU_ON`. boot.S still checks MPIDR_EL1 and parks any core that
   isn't 0, as the plan asks, but nothing in QEMU exercises that path.
-- *lld relaxes ADRP + ADD into NOP + ADR* when the target is within ±1 MB.
+- _lld relaxes ADRP + ADD into NOP + ADR_ when the target is within ±1 MB.
   So the disassembly of boot.S shows `nop; adr` where the source says
   `adrp; add`. It is still PC-relative.
-- *QEMU's semihosting command line* is the kernel path, then the `-append`
+- _QEMU's semihosting command line_ is the kernel path, then the `-append`
   words: `target/…/basekernel a b`.
-- *memset and memcmp* come from `compiler_builtins`, part of the toolchain's
+- _memset and memcmp_ come from `compiler_builtins`, part of the toolchain's
   sysroot. Nothing references memcpy or memmove yet.
-- *BSS zeroing is untested.* QEMU's ELF loader already zeroes BSS, so the
+- _BSS zeroing is untested._ QEMU's ELF loader already zeroes BSS, so the
   tests cannot tell whether boot.S's loop works. The loop is four
   instructions; read it if BSS ever looks wrong on another loader.
 
 **Decisions.**
-- *Tests are chosen at run time:* `-append test=NAME` is read through
+
+- _Tests are chosen at run time:_ `-append test=NAME` is read through
   semihosting `SYS_GET_CMDLINE`. This keeps one binary instead of a cargo
   feature and a rebuild per test, which matters from M2, where each fault
   needs its own test. An unknown name panics, so a typo in test.sh fails
   loudly.
-- *Semihosting is a two-instruction naked function* (`hlt #0xf000; ret`). The
+- _Semihosting is a two-instruction naked function_ (`hlt #0xf000; ret`). The
   calling convention already puts the operation in `x0` and the block pointer
   in `x1`, so Rust builds the parameter blocks.
-- *System register bits live in `arch/sysreg.rs`* and reach boot.S as `const`
+- _System register bits live in `arch/sysreg.rs`_ and reach boot.S as `const`
   operands, the same mechanism as the addresses. SCTLR_EL1 (`0x30d00818`) does
   not fit one MOV, so boot.S builds it with MOVZ + MOVK using assembler
   expressions on the one constant.
-- *SCTLR_EL1 is set explicitly at EL1*, whichever way we arrived, because its
+- _SCTLR_EL1 is set explicitly at EL1_, whichever way we arrived, because its
   reset value is partly UNKNOWN. It sets RES1, SA and SA0, with the MMU and
   caches off.
-- *The EL2 drop also sets CNTHCTL_EL2* (EL1PCTEN, EL1PCEN) and zeroes
+- _The EL2 drop also sets CNTHCTL_EL2_ (EL1PCTEN, EL1PCEN) and zeroes
   CNTVOFF_EL2. Otherwise M3's timer accesses would trap to EL2 only on
   `virtualization=on` boots, a confusing bug to meet later.
-- *EL3 entry (`secure=on`) parks silently.* It is out of scope.
-- *The console is a `SpinLock<Pl011>`.* The panic handler skips the lock and
+- _EL3 entry (`secure=on`) parks silently._ It is out of scope.
+- _The console is a `SpinLock<Pl011>`._ The panic handler skips the lock and
   writes through its own `Pl011`, so a panic while the lock is held still
   prints. A second panic during the report exits at once.
-- *Panic exit status is 101*, as for a Rust program.
-- *PL011 init follows the TRM:* disable, wait for !BUSY, flush with FEN = 0,
+- _Panic exit status is 101_, as for a Rust program.
+- _PL011 init follows the TRM:_ disable, wait for !BUSY, flush with FEN = 0,
   set IBRD/FBRD (24 MHz / (16 × 115200) → 13 + 1/64), write LCR_H last
   because it latches the divisor, mask and clear interrupts, enable. QEMU
   ignores the baud rate, but real hardware needs it.
@@ -722,18 +763,20 @@ image is one 20-byte LOAD segment at `0x4008_0000`, and the entry point is
 `_start`.
 
 **Decisions.**
-- *Constants reach assembly as `global_asm!` `const` operands.*
+
+- _Constants reach assembly as `global_asm!` `const` operands._
   `src/arch/mod.rs` passes `UART0_BASE = const platform::UART0_BASE`, and
   boot.S writes `{UART0_BASE}`. Every address stays in `src/platform.rs`. The
   same mechanism will carry trap frame offsets (`offset_of!`) in M2.
   Cost: the .S file is a Rust format string, so every literal brace must be
   doubled, comments included.
-- *The linker script is passed from `build.rs`*, not `.cargo/config.toml`. That
+- _The linker script is passed from `build.rs`_, not `.cargo/config.toml`. That
   gives an absolute path, and `rerun-if-changed=linker.ld` relinks when the
   script changes.
-- *Unwind tables are discarded in linker.ld.* See below.
+- _Unwind tables are discarded in linker.ld._ See below.
 
 **Things that broke.**
+
 - A comment in boot.S that read "`{NAME}` is replaced…" failed the build with
   "there is no argument named `NAME`". The format parser does not skip
   comments.
@@ -744,7 +787,8 @@ image is one 20-byte LOAD segment at `0x4008_0000`, and the entry point is
   reading dumps. With `panic = "abort"` nothing unwinds, so `/DISCARD/` them.
 
 **For M1.**
-- QEMU with `-d guest_errors` prints *"PL011 data written to disabled UART"*.
+
+- QEMU with `-d guest_errors` prints _"PL011 data written to disabled UART"_.
   UARTCR resets with UARTEN = 0. QEMU transmits anyway, but real hardware does
   not, so the M1 PL011 driver must set UARTCR.UARTEN and TXE (and RXE for M3).
 - The M0 test expects exit 124 (the time limit stopped QEMU), because nothing

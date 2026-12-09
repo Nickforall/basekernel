@@ -3,6 +3,17 @@
 
 include!("sdk.rs");
 
+struct Command<'a> {
+    name: &'a str,
+    args: &'a [&'a str],
+}
+
+impl<'a> Command<'a> {
+    fn new(name: &'a str, args: &'a [&'a str]) -> Self {
+        Self { name, args }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> i32 {
     print("basekernel WASM shell\n");
@@ -14,9 +25,6 @@ pub extern "C" fn _start() -> i32 {
         print("basekernel> ");
         let mut len = 0usize;
 
-        // Read one byte at a time until Enter (`\r` or `\n`) so pasted
-        // multi-line input is never lost. The UART IRQ handler echoes each key
-        // as it arrives, so the shell just maintains the line buffer.
         loop {
             // SAFETY: `&mut byte` lives inside WASM linear memory.
             let n = unsafe { read(CAP_CONSOLE_OUT, 0, &raw mut byte, 1) };
@@ -43,17 +51,28 @@ pub extern "C" fn _start() -> i32 {
             print("invalid utf-8\n");
             continue;
         };
-        let cmd = text.trim();
-        match cmd {
-            "" => {}
+
+        let args = text.split_whitespace().collect::<Vec<&str>>();
+
+        if args.is_empty() {
+            continue;
+        }
+
+        let cmd = Command::new(args[0], &args[..args.len()]);
+
+        match cmd.name {
             "ping" => print("pong\n"),
+            "echo" => {
+                print(cmd.args[1]);
+                print("\n");
+            }
             "exit" => {
                 print("bye\n");
                 return 0;
             }
             _ => {
                 print("unknown command: ");
-                print(cmd);
+                print(cmd.name);
                 print("\n");
             }
         }
