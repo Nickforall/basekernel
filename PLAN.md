@@ -118,10 +118,14 @@ Each milestone ends with something visible in the terminal and a test in `script
 - **Rust:** per-process `AddressSpace` in `ttbr0_el1` (`AP_USER`, `nG`, `PXN`, strict W^X, unmapped guard pages, zeroed frames), per-process capability handle tables, page-table-walking `copy_from_user`/`copy_to_user`, syscalls (`write`, `exit`, `yield`, `getpid`, `sleep`), killing a process that faults without disturbing others.
 - **Done when:** two EL0 processes print through capability-gated `write`, separate address spaces and register preservation across `svc`/preemption hold, adversarial EL0 programs (touching kernel memory, W^X violations, stack guard overflow, forged kernel pointers, ungranted handles) are killed or denied while healthy processes keep running, and all frames/heap are reclaimed.
 
-### M7 — WASM userland and a shell
-- **Rust:** a from-scratch zero-dependency WASM interpreter running as the single immutable (`r-x`) EL0 runtime, a read-only in-memory file system holding `.wasm` programs, capability-scoped `read`/`spawn`/`wait` syscalls, and a shell (`ls`, `cat`, `ps`, `run`, `uptime`) compiled to `wasm32-unknown-unknown`.
-- **Assembly:** the EL0 WASM runtime's `_start` and `svc` syscall stubs.
-- **Done when:** you can boot, type `run hello` (executing `hello.wasm` inside an isolated EL0 sandbox with only delegated capabilities), and get a prompt back.
+### M7a — WASM userland (no shell yet) ✅ (2026-12-09)
+- **Assembly:** the EL0 WASM runtime's `_start` and `svc` syscall stubs (`user/wasmrt/src/start.S`).
+- **Rust:** a from-scratch zero-dependency WASM interpreter running as the single immutable (`r-x`, shared across processes) EL0 runtime, an in-memory read-only file system (`src/fs/mod.rs`) holding `.wasm` programs compiled with `rustc --target wasm32-unknown-unknown`, capability-scoped `read`/`spawn`/`wait`/`mem_grow`/`uptime` syscalls, and real Rust `.wasm` apps exercising compute, linear memory growth, file reading, capability delegation/attenuation, and trap/malformed-module containment.
+- **Done when:** compiled Rust `.wasm` binaries execute in isolated EL0 sandboxes, delegate attenuated capabilities to child `.wasm` processes, trap cleanly on OOB/corrupt bytecode without affecting EL1 or siblings, and reclaim all frames and heap.
+
+### M7b — A WASM shell
+- **Rust:** `sh.wasm` (and `ls`, `cat`, `ps`, `run`, `uptime` commands) compiled to `wasm32-unknown-unknown`, plus console-read capability support for interactive typing.
+- **Done when:** you can boot, type `run hello`, and get a prompt back.
 
 ### After that — pick what sounds fun
 - Multi-core: start secondary cores with PSCI `CPU_ON`, per-core run queues.

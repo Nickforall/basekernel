@@ -65,5 +65,16 @@ pub const USER_DATA_BASE: usize = 0x0000_0000_0080_0000;
 /// immediately below the mapped stack pages is left unmapped as a hardware
 /// guard page.
 pub const USER_STACK_TOP: usize = 0x0000_0000_1000_0000;
-/// Number of 4 KB pages mapped for each user process's stack (16 KiB).
+/// Number of 4 KB pages mapped for each M6 assembly test process's stack (16 KiB).
 pub const USER_STACK_PAGES: usize = 4;
+/// Number of 4 KB pages mapped for each WASM runtime process's EL0 stack (32 KiB).
+pub const USER_WASM_STACK_PAGES: usize = 8;
+
+/// Base virtual address where a WASM process's `.wasm` binary is mapped
+/// read-only (`USER_RODATA`: r--, UXN=1, PXN=1).
+pub const USER_WASM_BASE: usize = 0x0000_0000_0100_0000;
+
+/// Base virtual address for a WASM process's linear memory (`USER_DATA`: rw-,
+/// UXN=1, PXN=1), grown on demand in 64 KiB WASM pages via `SYS_MEM_GROW`.
+/// Addresses above the mapped pages remain unmapped as a hardware guard.
+pub const USER_WASM_MEM_BASE: usize = 0x0000_0000_2000_0000;

@@ -17,6 +17,7 @@ mod console;
 mod arch;
 mod drivers;
 mod dtb;
+mod fs;
 mod interrupts;
 mod mm;
 mod platform;
@@ -62,9 +63,15 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
         semihosting::exit(0);
     }
 
-    // A normal boot runs until QEMU is closed (Ctrl-A X). Typed characters
-    // are echoed by the UART interrupt handler meanwhile.
-    main_loop(None);
+    // A normal boot launches the interactive EL0 WASM shell.
+    let sh = fs::find("sh.wasm").expect("sh.wasm missing from built-in FS");
+    let pid = process::spawn_wasm(
+        sh.name,
+        sh.data,
+        process::CapabilityTable::with_console_rw(),
+    )
+    .expect("failed to spawn sh.wasm");
+    let _ = process::wait(pid);
     semihosting::exit(0)
 }
 

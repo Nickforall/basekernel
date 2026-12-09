@@ -13,7 +13,7 @@ use crate::process::{
 use crate::sched::{self, thread::ThreadId};
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EPERM};
-use crate::{console, platform, user};
+use crate::{console, fs, platform, user};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -53,6 +53,10 @@ pub fn run_requested() -> bool {
             "user_preempt" => user_preempt(),
             "user_fault" => user_faults(),
             "user_caps" => user_caps(),
+            "wasm_hello" => wasm_hello(),
+            "wasm_caps" => wasm_caps(),
+            "wasm_trap" => wasm_trap(),
+            "shell" => wasm_shell(),
             _ => panic!("unknown test: {name}"),
         }
         ran = true;
@@ -731,4 +735,165 @@ fn user_caps() {
     drop(space);
 
     println!("test=user_caps: capabilities and user pointer checks enforced");
+}
+
+// --- M7a: WASM userland (EL0 zero-JIT interpreter + capabilities) ------------
+
+/// Runs compiled Rust `.wasm` apps (`hello.wasm` x2 and `compute.wasm`)
+/// concurrently in isolated EL0 sandboxes sharing one read-only physical copy
+/// of `wasmrt`, verifying recursion, i64 math, `br_table`, `call_indirect`,
+/// `memory.grow` via `SYS_MEM_GROW`, and zero frame/heap leaks on exit.
+fn wasm_hello() {
+    let hello = fs::find("hello.wasm").expect("hello.wasm missing");
+    let compute = fs::find("compute.wasm").expect("compute.wasm missing");
+
+    // Warm up shared `wasmrt` frames and Vec capacities before measuring.
+    let warm = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup hello.wasm");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+    let heap_before = heap::stats();
+
+    let p1 = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn hello-1");
+    let p2 = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn hello-2");
+    let p3 = process::spawn_wasm(
+        compute.name,
+        compute.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn compute");
+
+    assert_eq!(process::wait(p1), ExitStatus::Exited(0));
+    assert_eq!(process::wait(p2), ExitStatus::Exited(0));
+    assert_eq!(process::wait(p3), ExitStatus::Exited(0));
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "WASM process frames (including grown linear memory) leaked"
+    );
+    assert_eq!(heap::stats(), heap_before, "WASM process heap leaked");
+    println!("test=wasm_hello: concurrent .wasm apps ran in EL0, memory grown and reclaimed");
+}
+
+/// Tests capability-scoped file reading (`reader.wasm`) and capability
+/// delegation/attenuation across `SYS_SPAWN` + `SYS_WAIT` (`spawner.wasm` ->
+/// `child.wasm` with `secret.txt` withheld).
+fn wasm_caps() {
+    let reader = fs::find("reader.wasm").expect("reader.wasm missing");
+    let readme = fs::find("readme.txt").expect("readme.txt missing");
+
+    let mut reader_caps = CapabilityTable::with_console_write();
+    reader_caps.insert_at(
+        2,
+        Capability {
+            resource: Resource::File {
+                name: readme.name,
+                data: readme.data,
+            },
+            rights: Rights::READ,
+        },
+    );
+    let p_reader =
+        process::spawn_wasm(reader.name, reader.data, reader_caps).expect("spawn reader");
+    assert_eq!(process::wait(p_reader), ExitStatus::Exited(0));
+
+    let spawner = fs::find("spawner.wasm").expect("spawner.wasm missing");
+    let child = fs::find("child.wasm").expect("child.wasm missing");
+    let secret = fs::find("secret.txt").expect("secret.txt missing");
+
+    let mut spawner_caps = CapabilityTable::with_console_write();
+    spawner_caps.insert_at(
+        2,
+        Capability {
+            resource: Resource::File {
+                name: child.name,
+                data: child.data,
+            },
+            rights: Rights::EXEC,
+        },
+    );
+    spawner_caps.insert_at(
+        3,
+        Capability {
+            resource: Resource::File {
+                name: secret.name,
+                data: secret.data,
+            },
+            rights: Rights::READ,
+        },
+    );
+    let p_spawner =
+        process::spawn_wasm(spawner.name, spawner.data, spawner_caps).expect("spawn spawner");
+    assert_eq!(process::wait(p_spawner), ExitStatus::Exited(0));
+
+    println!("test=wasm_caps: capability-scoped file read and spawn delegation enforced");
+}
+
+/// Tests WASM sandbox containment: an out-of-bounds linear memory read
+/// (`oob.wasm` -> TRAP_OOB = 130) and a corrupt/truncated `.wasm` binary
+/// (`bad.wasm` -> TRAP_PARSE = 129) both fail cleanly inside EL0 while a
+/// healthy `hello.wasm` sibling finishes and all frames are reclaimed.
+fn wasm_trap() {
+    let hello = fs::find("hello.wasm").expect("hello.wasm missing");
+    let oob = fs::find("oob.wasm").expect("oob.wasm missing");
+    let bad = fs::find("bad.wasm").expect("bad.wasm missing");
+
+    // Warm up shared runtime frames.
+    let warm = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+
+    let p_ok = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn hello");
+    let p_oob =
+        process::spawn_wasm(oob.name, oob.data, CapabilityTable::empty()).expect("spawn oob");
+    let p_bad =
+        process::spawn_wasm(bad.name, bad.data, CapabilityTable::empty()).expect("spawn bad");
+
+    assert_eq!(process::wait(p_oob), ExitStatus::Exited(130));
+    assert_eq!(process::wait(p_bad), ExitStatus::Exited(129));
+    assert_eq!(process::wait(p_ok), ExitStatus::Exited(0));
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after WASM traps"
+    );
+    println!("test=wasm_trap: OOB trap (130) and corrupt module (129) contained, frames reclaimed");
+}
+
+/// Boots the interactive `sh.wasm` shell with console read+write capability
+/// and waits for it to exit cleanly (`scripts/test.sh` types `ping` + `exit`).
+fn wasm_shell() {
+    let sh = fs::find("sh.wasm").expect("sh.wasm missing");
+    let pid = process::spawn_wasm(sh.name, sh.data, CapabilityTable::with_console_rw())
+        .expect("spawn sh.wasm");
+    assert_eq!(process::wait(pid), ExitStatus::Exited(0));
+    println!("test=shell: sh.wasm exited cleanly");
 }

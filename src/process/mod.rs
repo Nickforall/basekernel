@@ -18,16 +18,29 @@
 
 use crate::arch::sysreg;
 use crate::mm::frame::{FRAMES, FrameAllocator};
-use crate::mm::paging::{self, DESC_AP_RO, DESC_AP_USER, DESC_VALID, Tables, USER_DATA, USER_TEXT};
+use crate::mm::paging::{
+    self, DESC_AP_RO, DESC_AP_USER, DESC_VALID, Tables, USER_DATA, USER_RODATA, USER_TEXT,
+};
 use crate::mm::{PAGE_SIZE, phys_to_virt};
 use crate::platform::{
     USER_ADDR_LIMIT, USER_CODE_BASE, USER_DATA_BASE, USER_STACK_PAGES, USER_STACK_TOP,
+    USER_WASM_BASE, USER_WASM_MEM_BASE, USER_WASM_STACK_PAGES,
 };
 use crate::sched::{self, thread::ThreadId};
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Layout constants and raw read-only/data bytes for the built-in EL0 WASM
+/// interpreter (`user/wasmrt/`), generated at build time by `build.rs`.
+mod wasmrt_image {
+    include!(concat!(env!("OUT_DIR"), "/wasmrt_layout.rs"));
+}
+
+/// Size of one WebAssembly linear memory page (64 KiB = 16 hardware pages).
+pub const WASM_PAGE_SIZE: usize = 65_536;
+const FRAMES_PER_WASM_PAGE: usize = WASM_PAGE_SIZE / PAGE_SIZE;
 
 pub type Pid = usize;
 
@@ -37,10 +50,10 @@ pub const CAP_CONSOLE_OUT: usize = 1;
 /// Maximum capability handles per process.
 pub const MAX_CAPS: usize = 16;
 
-/// Default physical frame quota per process (256 KiB of private frames,
-/// excluding page-table frames). Prevents a single user process from
-/// exhausting RAM.
-pub const DEFAULT_MAX_FRAMES: usize = 64;
+/// Default physical frame quota per process (1 MiB of private frames,
+/// excluding shared runtime code and page-table frames). Prevents any single
+/// user process from exhausting RAM.
+pub const DEFAULT_MAX_FRAMES: usize = 256;
 
 /// Bitmask of permissions carried by a capability handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +62,42 @@ pub struct Rights(u32);
 impl Rights {
     pub const READ: Self = Self(1 << 0);
     pub const WRITE: Self = Self(1 << 1);
+    pub const EXEC: Self = Self(1 << 2);
+    pub const WAIT: Self = Self(1 << 3);
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & (Self::READ.0 | Self::WRITE.0 | Self::EXEC.0 | Self::WAIT.0))
+    }
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
+
+    /// Attenuates `self` by intersecting with `mask` — rights can only shrink
+    /// when delegated to a child process, never grow.
+    pub const fn intersect(self, mask: Self) -> Self {
+        Self(self.0 & mask.0)
+    }
+
+    /// Combines two permission sets (used by the kernel when minting initial
+    /// capabilities for a process).
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
-/// What a capability handle grants access to. M7 extends this with in-memory
-/// files and `.wasm` binaries.
+/// What a capability handle grants access to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
+    /// Serial console (UART0).
     Console,
+    /// One read-only file in the in-memory file system.
+    File {
+        name: &'static str,
+        data: &'static [u8],
+    },
+    /// A child process spawned by this process (for `SYS_WAIT`).
+    Process { pid: Pid },
 }
 
 /// An unforgeable kernel-held handle granting `rights` on `resource`.
@@ -84,6 +122,19 @@ impl CapabilityTable {
         }
     }
 
+    /// A table granting read + write access to the console on `CAP_CONSOLE_OUT`.
+    pub fn with_console_rw() -> Self {
+        let mut table = Self::empty();
+        table.insert_at(
+            CAP_CONSOLE_OUT,
+            Capability {
+                resource: Resource::Console,
+                rights: Rights::READ.union(Rights::WRITE),
+            },
+        );
+        table
+    }
+
     /// A table granting only write access to the console on `CAP_CONSOLE_OUT`.
     pub fn with_console_write() -> Self {
         let mut table = Self::empty();
@@ -106,6 +157,23 @@ impl CapabilityTable {
     /// Looks up `handle`, or returns `None` if empty or out of range.
     pub fn get(&self, handle: usize) -> Option<Capability> {
         self.slots.get(handle).copied().flatten()
+    }
+
+    /// Inserts `cap` into the lowest free slot (skipping slot 0 so valid
+    /// handles are always non-zero) and returns its handle index.
+    pub fn insert_free(&mut self, cap: Capability) -> Option<usize> {
+        for slot in 1..MAX_CAPS {
+            if self.slots[slot].is_none() {
+                self.slots[slot] = Some(cap);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Removes and returns the capability at `handle`, if present.
+    pub fn remove(&mut self, handle: usize) -> Option<Capability> {
+        self.slots.get_mut(handle).and_then(Option::take)
     }
 }
 
@@ -157,6 +225,9 @@ pub struct AddressSpace {
     ttbr0: u64,
     owned_frames: Vec<usize>,
     max_frames: usize,
+    /// Number of 64 KiB WASM linear memory pages currently mapped at
+    /// `USER_WASM_MEM_BASE`.
+    wasm_mem_pages: usize,
 }
 
 impl AddressSpace {
@@ -174,6 +245,7 @@ impl AddressSpace {
             ttbr0,
             owned_frames: Vec::new(),
             max_frames,
+            wasm_mem_pages: 0,
         })
     }
 
@@ -242,6 +314,127 @@ impl AddressSpace {
                 .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
         }
         Ok(())
+    }
+
+    /// Copies `bytes` into freshly allocated zeroed frames and maps them at
+    /// `base_va` as `USER_RODATA` (`r--`, `UXN=1`, `PXN=1`, `nG=1`).
+    pub fn map_rodata(&mut self, base_va: usize, bytes: &[u8]) -> Result<(), &'static str> {
+        assert!(
+            base_va.is_multiple_of(PAGE_SIZE),
+            "rodata base not page aligned"
+        );
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let pages = bytes.len().div_ceil(PAGE_SIZE);
+        let mut frames = FRAMES.lock();
+        for i in 0..pages {
+            let pa = self.alloc_frame(&mut frames)?;
+            let start = i * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(bytes.len());
+            let chunk = &bytes[start..end];
+            let dst = phys_to_virt(pa) as *mut u8;
+            // SAFETY: `pa` is a freshly allocated, zeroed frame owned solely
+            // by this AddressSpace, and `chunk.len() <= PAGE_SIZE`.
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
+            self.tables_mut()
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_RODATA, &mut frames);
+        }
+        Ok(())
+    }
+
+    /// Maps `total_size` bytes (rounded up to pages) at `base_va` as
+    /// `USER_DATA` (`rw-`, `UXN=1`, `PXN=1`), initializing the first
+    /// `init_bytes.len()` bytes and leaving the rest zeroed (e.g. `.data` + `.bss`).
+    pub fn map_initialized_data(
+        &mut self,
+        base_va: usize,
+        init_bytes: &[u8],
+        total_size: usize,
+    ) -> Result<(), &'static str> {
+        assert!(
+            base_va.is_multiple_of(PAGE_SIZE),
+            "data base not page aligned"
+        );
+        assert!(init_bytes.len() <= total_size);
+        if total_size == 0 {
+            return Ok(());
+        }
+        let pages = total_size.div_ceil(PAGE_SIZE);
+        let mut frames = FRAMES.lock();
+        for i in 0..pages {
+            let pa = self.alloc_frame(&mut frames)?;
+            let start = i * PAGE_SIZE;
+            if start < init_bytes.len() {
+                let end = (start + PAGE_SIZE).min(init_bytes.len());
+                let chunk = &init_bytes[start..end];
+                let dst = phys_to_virt(pa) as *mut u8;
+                // SAFETY: `pa` is a freshly allocated, zeroed frame owned solely
+                // by this AddressSpace, and `chunk.len() <= PAGE_SIZE`.
+                unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
+            }
+            self.tables_mut()
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
+        }
+        Ok(())
+    }
+
+    /// Maps permanent shared read-only physical frames at `base_va` with
+    /// `attrs` (`USER_TEXT` or `USER_RODATA`) without taking ownership of them.
+    pub fn map_shared_pages(&mut self, base_va: usize, phys_frames: &[usize], attrs: u64) {
+        assert!(
+            base_va.is_multiple_of(PAGE_SIZE),
+            "shared base not page aligned"
+        );
+        assert!(
+            attrs & DESC_AP_RO != 0,
+            "shared user frames must be mapped read-only"
+        );
+        let mut frames = FRAMES.lock();
+        for (i, &pa) in phys_frames.iter().enumerate() {
+            self.tables_mut()
+                .map_page(base_va + i * PAGE_SIZE, pa, attrs, &mut frames);
+        }
+    }
+
+    /// Grows this process's WASM linear memory at `USER_WASM_MEM_BASE` by
+    /// `delta_wasm_pages` 64 KiB pages (16 zeroed 4 KB frames each), enforcing
+    /// the per-process `max_frames` quota atomically. Returns the previous page
+    /// count on success.
+    pub fn grow_wasm_memory(&mut self, delta_wasm_pages: usize) -> Result<usize, ()> {
+        let old_pages = self.wasm_mem_pages;
+        if delta_wasm_pages == 0 {
+            return Ok(old_pages);
+        }
+        let add_frames = delta_wasm_pages
+            .checked_mul(FRAMES_PER_WASM_PAGE)
+            .ok_or(())?;
+        let needed_owned = self.owned_frames.len().checked_add(add_frames).ok_or(())?;
+        if needed_owned > self.max_frames {
+            return Err(());
+        }
+        let new_pages = old_pages.checked_add(delta_wasm_pages).ok_or(())?;
+        let base_va = USER_WASM_MEM_BASE
+            .checked_add(old_pages.checked_mul(WASM_PAGE_SIZE).ok_or(())?)
+            .ok_or(())?;
+        let end_va = base_va
+            .checked_add(delta_wasm_pages.checked_mul(WASM_PAGE_SIZE).ok_or(())?)
+            .ok_or(())?;
+        if end_va > USER_ADDR_LIMIT {
+            return Err(());
+        }
+
+        let mut frames = FRAMES.lock();
+        if frames.free_count() < add_frames {
+            return Err(());
+        }
+        for i in 0..add_frames {
+            let pa = self.alloc_frame(&mut frames).map_err(|_| ())?;
+            self.tables_mut()
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
+        }
+        self.wasm_mem_pages = new_pages;
+        Ok(old_pages)
     }
 
     /// Checks that every page covering `[user_va, user_va + len)` is within
@@ -381,6 +574,114 @@ struct ProcessRecord {
 
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
 static PROCESSES: SpinLock<Vec<ProcessRecord>> = SpinLock::new(Vec::new());
+
+/// Permanent physical frames holding the shared read-only `.text` and `.rodata`
+/// segments of the single built-in EL0 WASM interpreter. Allocated once on
+/// first `spawn_wasm` and mapped read-only into every WASM process's TTBR0_EL1.
+struct SharedWasmRuntime {
+    text_frames: Vec<usize>,
+    rodata_frames: Vec<usize>,
+}
+
+static SHARED_WASMRT: SpinLock<Option<SharedWasmRuntime>> = SpinLock::new(None);
+
+/// Ensures the shared read-only EL0 WASM runtime frames are allocated and
+/// synced in the I-cache, returning `(text_frames, rodata_frames)` clones.
+fn shared_wasmrt_frames() -> (Vec<usize>, Vec<usize>) {
+    let mut guard = SHARED_WASMRT.lock();
+    if guard.is_none() {
+        let mut frames = FRAMES.lock();
+        let alloc_segment =
+            |bytes: &[u8], sync_ic: bool, frames: &mut FrameAllocator| -> Vec<usize> {
+                let pages = bytes.len().div_ceil(PAGE_SIZE);
+                let mut list = Vec::with_capacity(pages);
+                for i in 0..pages {
+                    let pa = frames.alloc_zeroed().expect("out of frames for wasmrt");
+                    let start = i * PAGE_SIZE;
+                    let end = (start + PAGE_SIZE).min(bytes.len());
+                    let chunk = &bytes[start..end];
+                    let dst = phys_to_virt(pa) as *mut u8;
+                    // SAFETY: freshly allocated zeroed frame owned exclusively here.
+                    unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
+                    if sync_ic {
+                        paging::sync_icache(phys_to_virt(pa), PAGE_SIZE);
+                    }
+                    list.push(pa);
+                }
+                list
+            };
+        let text_frames = alloc_segment(wasmrt_image::TEXT_BYTES, true, &mut frames);
+        let rodata_frames = alloc_segment(wasmrt_image::RODATA_BYTES, false, &mut frames);
+        *guard = Some(SharedWasmRuntime {
+            text_frames,
+            rodata_frames,
+        });
+    }
+    let rt = guard.as_ref().unwrap();
+    (rt.text_frames.clone(), rt.rodata_frames.clone())
+}
+
+/// Spawns a new EL0 WASM process: maps the shared immutable WASM interpreter
+/// (`r-x` text, `r--` rodata), private zeroed interpreter `.data`/`.bss` and
+/// 32 KiB stack (above an unmapped guard page), and the `.wasm` binary mapped
+/// read-only (`r--`) at `USER_WASM_BASE`. Passes `wasm_bytes.len()` in `x0`.
+pub fn spawn_wasm(
+    name: &'static str,
+    wasm_bytes: &[u8],
+    caps: CapabilityTable,
+) -> Result<Pid, &'static str> {
+    let (text_frames, rodata_frames) = shared_wasmrt_frames();
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES)?;
+
+    // Shared immutable interpreter code (r-x, PXN=1) and constants (r--, UXN=1, PXN=1).
+    space.map_shared_pages(wasmrt_image::TEXT_VA, &text_frames, USER_TEXT);
+    if !rodata_frames.is_empty() {
+        space.map_shared_pages(wasmrt_image::RODATA_VA, &rodata_frames, USER_RODATA);
+    }
+    // Private interpreter .data + .bss (rw-, UXN=1, PXN=1).
+    if wasmrt_image::DATA_MEMSZ > 0 {
+        space.map_initialized_data(
+            wasmrt_image::DATA_VA,
+            wasmrt_image::DATA_BYTES,
+            wasmrt_image::DATA_MEMSZ,
+        )?;
+    }
+    // Read-only .wasm module mapped at USER_WASM_BASE (r--, UXN=1, PXN=1).
+    space.map_rodata(USER_WASM_BASE, wasm_bytes)?;
+    // 32 KiB EL0 stack above an unmapped guard page.
+    let stack_base = USER_STACK_TOP - USER_WASM_STACK_PAGES * PAGE_SIZE;
+    space.map_zeroed_data(stack_base, USER_WASM_STACK_PAGES)?;
+
+    let ttbr0 = space.ttbr0();
+    let process = Arc::new(Process {
+        pid,
+        name,
+        ttbr0,
+        address_space: SpinLock::new(space),
+        caps: SpinLock::new(caps),
+    });
+
+    PROCESSES.lock().push(ProcessRecord {
+        pid,
+        thread_id: None,
+        status: None,
+    });
+
+    let thread_id = sched::spawn_user(
+        name,
+        process,
+        wasmrt_image::ENTRY_VA as u64,
+        USER_STACK_TOP as u64,
+        wasm_bytes.len() as u64,
+    );
+
+    let mut procs = PROCESSES.lock();
+    if let Some(rec) = procs.iter_mut().find(|r| r.pid == pid) {
+        rec.thread_id = Some(thread_id);
+    }
+    Ok(pid)
+}
 
 /// Spawns a new EL0 process from raw AArch64 machine code `code`, with
 /// `data_pages` zeroed read-write pages at `USER_DATA_BASE`, a 16 KiB stack

@@ -326,6 +326,46 @@ boot m6-user-caps virt -append test=user_caps
 expect m6-user-caps 0 \
     'test=user_caps: capabilities and user pointer checks enforced'
 
+# --- M7a: WASM userland (no shell yet) ---------------------------------------
+
+# Real Rust `.wasm` apps (`hello.wasm` x2 and `compute.wasm`) run concurrently
+# inside isolated EL0 sandboxes sharing one physical copy of `wasmrt`, testing
+# recursion, i64 ops, br_table, call_indirect, memory.grow, and zero leaks.
+for entry in el1 el2; do
+    machine=virt
+    [ "$entry" = el2 ] && machine=virt,virtualization=on
+    boot "m7-wasm-hello-$entry" "$machine" -append test=wasm_hello
+    expect "m7-wasm-hello-$entry" 0 \
+        'hello from wasm \(pid [0-9]+\)' \
+        'compute\.wasm: all checks ok' \
+        'test=wasm_hello: concurrent \.wasm apps ran in EL0, memory grown and reclaimed'
+done
+
+# Capability-scoped file read (`reader.wasm`) and capability delegation +
+# attenuation across SYS_SPAWN/SYS_WAIT (`spawner.wasm` -> `child.wasm` with
+# `secret.txt` withheld).
+boot m7-wasm-caps virt -append test=wasm_caps
+expect m7-wasm-caps 0 \
+    'basekernel: capability-isolated WASM userland' \
+    'child\.wasm: running' \
+    'spawner\.wasm: child exited 0, secret withheld' \
+    'test=wasm_caps: capability-scoped file read and spawn delegation enforced'
+
+# WASM sandbox traps: out-of-bounds linear memory read (exit 130) and corrupt
+# binary (exit 129) are contained inside EL0 while a healthy sibling runs and
+# all frames are reclaimed.
+boot m7-wasm-trap virt -append test=wasm_trap
+expect m7-wasm-trap 0 \
+    'hello from wasm \(pid [0-9]+\)' \
+    'test=wasm_trap: OOB trap \(130\) and corrupt module \(129\) contained, frames reclaimed'
+
+# Interactive WASM shell: typing `ping` returns `pong`, and `exit` ends cleanly.
+boot_typing m7-wasm-shell virt 'ping\rexit\r' -append test=shell
+expect m7-wasm-shell 0 \
+    'basekernel WASM shell' \
+    'pong' \
+    'test=shell: sh\.wasm exited cleanly'
+
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed"
     exit 1

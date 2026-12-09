@@ -18,6 +18,18 @@ static CONSOLE: SpinLock<Pl011> = SpinLock::new(
     unsafe { Pl011::new(phys_to_virt(UART0_BASE)) },
 );
 
+/// Input buffer for the console.
+static INPUT_BUFFER: SpinLock<InputBuffer> = SpinLock::new(InputBuffer {
+    buffer: [0; 128],
+    head: 0,
+    tail: 0,
+});
+
+struct InputBuffer {
+    buffer: [u8; 128],
+    head: usize,
+    tail: usize,
+}
 /// Sets up the UART. Call before printing: before this, the PL011 is still
 /// disabled from reset.
 pub fn init() {
@@ -31,26 +43,47 @@ pub fn enable_input() {
 }
 
 /// Called from the IRQ handler for UART0_IRQ: echoes everything waiting in
-/// the receive FIFO back to the terminal.
+/// the receive FIFO back to the terminal and queues the bytes into
+/// `INPUT_BUFFER` for console readers.
 pub fn handle_receive_interrupt() {
-    let mut uart = CONSOLE.lock();
-    while let Some(byte) = uart.read_byte() {
-        match byte {
-            // Enter sends a carriage return. Echo a newline, which
-            // write_str turns into "\r\n".
-            b'\r' => {
-                let _ = uart.write_str("\n");
-                ENTER_PRESSED.store(true, Ordering::Relaxed);
+    let mut bytes = [0u8; 32];
+    let mut len = 0;
+
+    {
+        let mut uart = CONSOLE.lock();
+        while let Some(byte) = uart.read_byte() {
+            match byte {
+                // Enter sends a carriage return. Echo a newline, which
+                // write_str turns into "\r\n".
+                b'\r' => {
+                    let _ = uart.write_str("\n");
+                    ENTER_PRESSED.store(true, Ordering::Relaxed);
+                }
+                // Backspace sends DEL (0x7f). Step back, blank the character,
+                // and step back again.
+                0x7f => {
+                    let _ = uart.write_str("\x08 \x08");
+                }
+                _ => uart.write_byte(byte),
             }
-            // Backspace sends DEL (0x7f). Step back, blank the character,
-            // and step back again.
-            0x7f => {
-                let _ = uart.write_str("\x08 \x08");
+            if len < bytes.len() {
+                bytes[len] = byte;
+                len += 1;
             }
-            _ => uart.write_byte(byte),
+        }
+        uart.clear_receive_interrupts();
+    }
+
+    // Push outside CONSOLE's lock so CONSOLE and INPUT_BUFFER are never nested.
+    let mut input = INPUT_BUFFER.lock();
+    for &byte in &bytes[..len] {
+        let head = input.head;
+        let next_head = (head + 1) % input.buffer.len();
+        if next_head != input.tail {
+            input.buffer[head] = byte;
+            input.head = next_head;
         }
     }
-    uart.clear_receive_interrupts();
 }
 
 /// Whether Enter was pressed since the last call.
@@ -86,6 +119,18 @@ pub fn write_bytes(bytes: &[u8]) {
             uart.write_byte(b'\r');
         }
         uart.write_byte(byte);
+    }
+}
+
+/// Pops the next queued input byte from `INPUT_BUFFER`, or `None` if empty.
+pub fn read_byte() -> Option<u8> {
+    let mut buffer = INPUT_BUFFER.lock();
+    if buffer.head == buffer.tail {
+        None
+    } else {
+        let byte = buffer.buffer[buffer.tail];
+        buffer.tail = (buffer.tail + 1) % buffer.buffer.len();
+        Some(byte)
     }
 }
 

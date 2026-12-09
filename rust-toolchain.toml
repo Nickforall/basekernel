@@ -1,4 +1,4 @@
 [toolchain]
 channel = "1.98.0"
-targets = ["aarch64-unknown-none-softfloat"]
+targets = ["aarch64-unknown-none-softfloat", "wasm32-unknown-unknown"]
 components = ["llvm-tools", "clippy", "rustfmt"]

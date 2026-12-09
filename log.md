@@ -1,5 +1,91 @@
 # basekernel log
 
+## 2026-12-09 — M7a done: WASM userland (no shell yet)
+
+**Result.** Real Rust programs compiled with `rustc --target wasm32-unknown-unknown`
+now execute inside isolated EL0 sandboxes on `basekernel`, powered by a
+from-scratch, zero-dependency, zero-JIT WebAssembly 1.0 interpreter (`wasmrt`)
+running in EL0. The kernel (EL1) parses zero untrusted `.wasm` bytecode and
+zero ELFs at runtime. `scripts/test.sh` now has 34 checks, all passing across
+EL1 and EL2 boots with zero QEMU guest errors and zero frame/heap leaks.
+
+How it works:
+- **Single immutable EL0 runtime (`user/wasmrt/`)**:
+  - Standalone `#![no_std]`, `#![no_main]`, zero-crate Rust binary linked at
+    `USER_CODE_BASE` (`0x0040_0000`) with page-aligned `.text` (`23 KiB`),
+    `.rodata` (`2.3 KiB`), and all-zero `.bss` (`0 B` in `.data`, ~115 KiB
+    zeroed `.bss` holding `Module` and `Vm` so the 32 KiB EL0 stack stays small).
+  - `user/wasmrt/src/start.S` provides `_start` (receives `wasm_len` in `x0`,
+    calls `wasmrt_main`, exits via `SYS_EXIT`) and `raw_syscall4` (`svc #0`).
+  - `user/wasmrt/src/parser.rs`: zero-alloc, zero-panic WebAssembly 1.0 binary
+    parser (magic/version, LEB128 with overflow checks, Type/Import/Function/
+    Table/Memory/Global/Export/Start/Element/Code/Data sections).
+  - `user/wasmrt/src/exec.rs`: stack-machine interpreter covering all MVP
+    control flow (`block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`/`call`/
+    `call_indirect` with signature CFI), locals/globals, all `i32`/`i64`
+    loads/stores/comparisons/arithmetic/shifts/rotates/sign-ext + bulk memory
+    (`memory.copy`/`memory.fill`), and `memory.grow` via `SYS_MEM_GROW`.
+    All linear-memory accesses check 64-bit effective addresses
+    `(base as u64) + (offset as u64) + width <= mem_bytes`.
+- **Shared read-only runtime frames & zero EL1 ELF parsing** (`build.rs`,
+  `src/process/mod.rs`):
+  - `build.rs` compiles `user/wasmrt` for `aarch64-unknown-none-softfloat`,
+    extracts its 3 `PT_LOAD` segments on the host into `$OUT_DIR/wasmrt_*.bin`
+    and `wasmrt_layout.rs`, and compiles each app in `user/apps/` to
+    `wasm32-unknown-unknown` (`-C target-cpu=mvp -C link-arg=-zstack-size=16384`).
+  - `process::spawn_wasm` maps **one shared physical copy** of `wasmrt`'s
+    `.text` (`USER_TEXT`: `r-x`, `PXN=1`) and `.rodata` (`USER_RODATA`: `r--`,
+    `UXN=1`, `PXN=1`) into every WASM process's `TTBR0_EL1`, plus private
+    zeroed `.bss`, a 32 KiB stack above an unmapped guard page, and the `.wasm`
+    binary mapped read-only (`USER_RODATA`) at `USER_WASM_BASE` (`0x0100_0000`).
+  - WASM linear memory lives at `USER_WASM_MEM_BASE` (`0x2000_0000`) and grows
+    on demand in 64 KiB pages (16 zeroed 4 KB frames each) via `SYS_MEM_GROW`,
+    capped by the per-process frame quota (`DEFAULT_MAX_FRAMES = 256` = 1 MiB)
+    with unmapped guard space above it.
+- **In-memory FS and capability syscalls** (`src/fs/mod.rs`, `src/syscall/mod.rs`):
+  - Read-only in-memory FS holds `hello.wasm`, `compute.wasm`, `reader.wasm`,
+    `spawner.wasm`, `child.wasm`, `oob.wasm`, `bad.wasm`, `readme.txt`, `secret.txt`.
+  - Added `SYS_READ` (offset-based read on `Resource::File` + `Rights::READ`),
+    `SYS_SPAWN` (requires `Resource::File` + `Rights::EXEC`, delegates only
+    explicitly listed parent handles with attenuated rights, reserves parent's
+    `Resource::Process` wait slot up front so `EMFILE` creates no orphans),
+    `SYS_WAIT` (consumes `Resource::Process` + `Rights::WAIT`), `SYS_MEM_GROW`,
+    and `SYS_UPTIME`.
+
+New checks in `scripts/test.sh` (4 checks, 34 total):
+- `m7-wasm-hello-el1`/`-el2`: runs two `hello.wasm` and one `compute.wasm`
+  (recursion, `i64` math, `br_table`, `call_indirect`, `memory.grow`)
+  concurrently, verifying output and exact zero frame/heap leaks on exit.
+- `m7-wasm-caps`: `reader.wasm` reads granted `readme.txt` and gets `EBADF` on
+  handle 5; `spawner.wasm` verifies `spawn(secret.txt)` returns `EPERM`, spawns
+  `child.wasm` delegating only console write (withholding `secret.txt`),
+  `child.wasm` confirms handle 3 returns `EBADF`, and parent confirms waiting
+  twice returns `EBADF`.
+- `m7-wasm-trap`: `oob.wasm` traps cleanly with exit `130` (`TRAP_OOB`) and
+  corrupt `bad.wasm` traps with exit `129` (`TRAP_PARSE`) while a healthy
+  `hello.wasm` finishes and all frames are reclaimed.
+
+**Bugs injected to confirm the tests catch them (and prove two-ring defense).**
+- Disable `mem_ea` bounds check inside `wasmrt/src/exec.rs`: `oob.wasm`
+  immediately hit the **Ring-2 hardware MMU guard** (`ESR 0x92000007`, EL0
+  read translation fault level 3 at `FAR 0x20010012`) and was killed by EL1
+  without touching the kernel or sibling `hello.wasm`, while `m7-wasm-trap`
+  caught that Ring-1 didn't trap cleanly (`Killed` instead of `Exited(130)`).
+- Remove `Rights::EXEC` check in `sys_spawn`: `m7-wasm-caps` failed
+  immediately (`spawner.wasm` exited `1`).
+
+**Decisions.**
+- *Zero `.data` in `wasmrt`:* making `HostFn::Write = 0`, `ValType::I32 = 0`,
+  `LabelKind::Function = 0`, and storing `func_idx + 1` in `Vm::table` keeps
+  all ~115 KiB of `MODULE` and `VM` in `.bss`, shrinking `wasmrt_data.bin`
+  from 115 KiB to 0 bytes.
+- *Shared read-only runtime frames:* `AddressSpace::map_shared_pages` maps
+  `wasmrt`'s `.text` and `.rodata` without adding them to `owned_frames`, so
+  all WASM processes share one 28 KiB physical copy of the interpreter.
+- *`-C link-arg=-zstack-size=16384 --strip-all` for `.wasm` apps:* Rust's
+  default 1 MiB WASM stack would require 16 WASM pages per app; 16 KiB keeps
+  each `.wasm` app to 1 initial 64 KiB page and 69 B–3.3 KiB on disk.
+
 ## 2026-12-09 — M6 done: userspace, isolation and capabilities
 
 **Result.** EL0 user processes with per-process `TTBR0_EL1` page tables,
