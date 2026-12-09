@@ -1,0 +1,734 @@
+//! Boot-time tests. scripts/test.sh picks one by booting with
+//! `-append test=NAME`; the kernel reads the command line through semihosting.
+//! They run after interrupts are set up, and the kernel exits when they
+//! finish.
+
+use crate::arch::{daif, semihosting};
+use crate::drivers::timer;
+use crate::mm::{self, PAGE_SIZE, frame::FRAMES, heap};
+use crate::process::{
+    self, AddressSpace, CAP_CONSOLE_OUT, Capability, CapabilityTable, DEFAULT_MAX_FRAMES,
+    ExitStatus, Resource, Rights,
+};
+use crate::sched::{self, thread::ThreadId};
+use crate::sync::SpinLock;
+use crate::syscall::{EBADF, EPERM};
+use crate::{console, platform, user};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Runs the test named by `test=NAME` on the command line, if there is one,
+/// and returns whether it ran one. An unknown name panics, so a typo in
+/// test.sh fails loudly.
+pub fn run_requested() -> bool {
+    let mut buf = [0u8; 512];
+    let Some(cmdline) = semihosting::command_line(&mut buf) else {
+        return false;
+    };
+    let mut ran = false;
+    for word in cmdline.split_ascii_whitespace() {
+        let Some(name) = word.strip_prefix("test=") else {
+            continue;
+        };
+        match name {
+            "boot" => {} // booting this far is the test
+            "panic" => panic!("deliberate panic requested by test=panic"),
+            "brk" => brk(),
+            "unmapped" => unmapped_write(),
+            "uptime" => crate::main_loop(Some(2)),
+            "echo" => echo(),
+            "lock" => lock_masks_irqs(),
+            "null" => null_read(),
+            "rodata" => rodata_write(),
+            "text" => text_write(),
+            "nx" => data_execute(),
+            "frames" => frames(),
+            "vec" => vec(),
+            "threads" => threads(),
+            "switch" => switches(),
+            "user" => user_processes(),
+            "user_preempt" => user_preempt(),
+            "user_fault" => user_faults(),
+            "user_caps" => user_caps(),
+            _ => panic!("unknown test: {name}"),
+        }
+        ran = true;
+    }
+    ran
+}
+
+/// Waits for one line of input. scripts/test.sh types `hello` and Enter,
+/// and the UART interrupt handler echoes each character as it arrives. This
+/// only waits for the Enter.
+fn echo() {
+    println!("test=echo: waiting for a line");
+    while !console::take_enter_pressed() {
+        daif::wait_for_interrupt();
+    }
+}
+
+/// Checks that holding a SpinLock masks IRQs, and that dropping the guard
+/// unmasks them again.
+fn lock_masks_irqs() {
+    static LOCK: SpinLock<()> = SpinLock::new(());
+    assert!(!daif::irqs_masked(), "IRQs should be unmasked after boot");
+    {
+        let _guard = LOCK.lock();
+        assert!(
+            daif::irqs_masked(),
+            "IRQs not masked while a SpinLock is held"
+        );
+    }
+    assert!(
+        !daif::irqs_masked(),
+        "IRQs still masked after the guard dropped"
+    );
+    println!("test=lock: IRQs masked while a SpinLock is held");
+}
+
+/// Executes `BRK #0x2a` with known values in x0, x9, x20 and x28. The handler
+/// reports it and resumes at the next instruction. That instruction sets
+/// `resumed`, so returning anywhere else is caught. The four registers must
+/// come back unchanged, which checks the whole save-and-restore path.
+fn brk() {
+    let (mut x0, mut x9, mut x20, mut x28) = (0xb00_u64, 0xb09_u64, 0xb20_u64, 0xb28_u64);
+    let resumed: u64;
+    // SAFETY: BRK traps to handle_exception, which steps over it, and
+    // vectors.S restores every register from the trap frame. The asm changes
+    // only the registers it names.
+    unsafe {
+        asm!(
+            "mov {resumed}, #0",
+            "brk #0x2a",
+            "mov {resumed}, #1", // runs only if the handler resumes right here
+            resumed = out(reg) resumed,
+            inout("x0") x0,
+            inout("x9") x9,
+            inout("x20") x20,
+            inout("x28") x28,
+        );
+    }
+    assert_eq!(resumed, 1, "the instruction after BRK did not run");
+    assert_eq!(
+        (x0, x9, x20, x28),
+        (0xb00, 0xb09, 0xb20, 0xb28),
+        "registers changed across the exception"
+    );
+    println!("test=brk: resumed after BRK with registers intact");
+}
+
+/// Writes to an address the kernel does not map: where a device would be if
+/// one were there. The write must raise a data abort, which the handler
+/// reports before stopping the kernel.
+fn unmapped_write() {
+    let addr = mm::phys_to_virt(platform::UNASSIGNED_ADDR) as *mut u32;
+    // SAFETY: this write is meant to fail. Nothing is mapped at the address,
+    // so no memory changes: the CPU raises a data abort, and the handler
+    // reports it and stops the kernel without returning here.
+    unsafe { addr.write_volatile(0xdead) };
+    panic!("write to {addr:p} did not fault");
+}
+
+/// Reads from address 0. With the lower half unmapped this must be a
+/// translation fault at level 0: the walk stops at the first table.
+///
+/// Inline asm, not `ptr::null().read_volatile()`: Rust checks for a null
+/// pointer in debug builds and would panic before the load ever ran.
+fn null_read() {
+    let value: u64;
+    // SAFETY: this load is meant to fail. The CPU raises a data abort and
+    // the handler stops the kernel without returning here.
+    unsafe {
+        asm!("ldr {value}, [{null}]", value = out(reg) value, null = in(reg) 0usize, options(nostack, readonly));
+    }
+    panic!("reading address 0 gave {value:#x} instead of faulting");
+}
+
+/// Writes to a constant in .rodata, which the kernel maps read-only.
+fn rodata_write() {
+    static READ_ONLY: u32 = 0x1234;
+    read_only_write("rodata", &raw const READ_ONLY as usize);
+}
+
+/// Writes over the first instruction of this very function, in .text,
+/// which the kernel maps read-only.
+fn text_write() {
+    read_only_write("text", text_write as fn() as usize);
+}
+
+/// Writes to `addr`, in a read-only page of section `section`. This must be
+/// a permission fault at level 3, the level of the page.
+fn read_only_write(section: &str, addr: usize) {
+    println!("test={section}: writing to {addr:#x}");
+    // SAFETY: this store is meant to fail. The page is read-only, so the CPU
+    // raises a data abort without writing, and the handler stops the kernel
+    // without returning here.
+    unsafe {
+        asm!("str {value:w}, [{addr}]", value = in(reg) 0xdead, addr = in(reg) addr, options(nostack));
+    }
+    panic!("write to {addr:#x} in .{section} did not fault");
+}
+
+/// Branches to an instruction (a RET) in .data, which the kernel maps
+/// without execute permission. This must be an instruction abort, a
+/// permission fault at level 3, before the RET runs.
+fn data_execute() {
+    static mut CODE: [u32; 1] = [0xd65f_03c0]; // RET
+    let addr = &raw const CODE as usize;
+    println!("test=nx: jumping to {addr:#x}");
+    // SAFETY: this branch is meant to fail: the page is not executable, so
+    // the CPU raises an instruction abort before executing anything there.
+    // Were it to run, it would be a RET straight back here.
+    unsafe { asm!("blr {addr}", addr = in(reg) addr, clobber_abi("C")) };
+    panic!("executing from {addr:#x} in .data did not fault");
+}
+
+/// Takes frames from the frame allocator, gives them back, and checks they
+/// are reused: the most recently freed comes back first.
+fn frames() {
+    let mut frames = FRAMES.lock();
+    let before = frames.free_count();
+    let a = frames.alloc().expect("out of frames");
+    let b = frames.alloc().expect("out of frames");
+    assert!(a != b && a.is_multiple_of(PAGE_SIZE) && b.is_multiple_of(PAGE_SIZE));
+    assert_eq!(frames.free_count(), before - 2);
+    // SAFETY: both came from this allocator and nothing uses them.
+    unsafe {
+        frames.free(a);
+        frames.free(b);
+    }
+    assert_eq!(frames.free_count(), before);
+    assert_eq!(
+        frames.alloc(),
+        Some(b),
+        "the last frame freed should come back first"
+    );
+    assert_eq!(frames.alloc(), Some(a));
+    // SAFETY: as above.
+    unsafe {
+        frames.free(b);
+        frames.free(a);
+    }
+    assert_eq!(frames.free_count(), before);
+    drop(frames);
+    println!("test=frames: {before} frames free; freed frames are reused");
+}
+
+/// Uses the heap through Box, Vec and String, and checks that freed memory
+/// comes back: afterwards the heap must be one free block again, as large
+/// as before, which only happens if every freed block was merged with its
+/// neighbours.
+fn vec() {
+    let before = heap::stats();
+
+    // A Vec that grows by reallocating: 4, 8, 16, ... 16384 elements.
+    let mut squares = Vec::new();
+    for i in 0..10_000u64 {
+        squares.push(i * i);
+    }
+    // The sum of i^2 for i < n is (n-1) n (2n-1) / 6.
+    assert_eq!(squares.iter().sum::<u64>(), 9_999 * 10_000 * 19_999 / 6);
+
+    // Alignment above the heap's 16 bytes.
+    #[repr(align(4096))]
+    struct PageAligned([u8; 64]);
+    let page = Box::new(PageAligned([7; 64]));
+    assert!((&raw const *page as usize).is_multiple_of(4096));
+    assert!(page.0.iter().all(|&b| b == 7));
+
+    let text = format!("{} {}", "heap", squares.len());
+    assert_eq!(text, "heap 10000");
+    drop((squares, page, text));
+
+    // 64 MiB through a 4 MiB heap: works only if freed memory is reused.
+    // (Zeroed, because that is one memset; any other value is filled in a
+    // byte at a time, which is slow in a debug build.)
+    for i in 1..=64u8 {
+        let mut block = alloc::vec![0u8; 1 << 20];
+        let last = block.len() - 1;
+        (block[0], block[last]) = (i, i);
+        assert!(block[0] == i && block[last] == i && block[last / 2] == 0);
+    }
+
+    let after = heap::stats();
+    assert_eq!(after, before, "heap (free bytes, largest block) changed");
+    assert_eq!(after.0, after.1, "the free heap is not one block");
+    println!(
+        "test=vec: Vec, Box and String work; heap back to {} KiB in one block",
+        after.1 >> 10
+    );
+}
+
+/// Three threads, A, B and C, that never yield. Each prints five lines and
+/// busy-waits three ticks after each, so only preemption by the timer can
+/// interleave them. While waiting, each holds known values in 17 registers
+/// (`spin_with_registers`), which every preemption must give back.
+fn threads() {
+    const STEPS: u64 = 5;
+    // Each line gets a number in the order printed, and each thread records
+    // the numbers of its first and last line.
+    static NEXT_LINE: AtomicU64 = AtomicU64::new(0);
+    static FIRST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    let preemptions_before = sched::stats().1;
+    let ids: Vec<ThreadId> = ["A", "B", "C"]
+        .into_iter()
+        .enumerate()
+        .map(|(n, name)| {
+            sched::spawn(name, move || {
+                for step in 0..STEPS {
+                    let line = NEXT_LINE.fetch_add(1, Ordering::Relaxed);
+                    if step == 0 {
+                        FIRST[n].store(line, Ordering::Relaxed);
+                    }
+                    LAST[n].store(line, Ordering::Relaxed);
+                    println!("thread {name}: step {step}");
+                    let seed = ((n as u64 + 1) << 32) | (step << 16);
+                    spin_with_registers(seed, timer::ticks() + 3);
+                }
+            })
+        })
+        .collect();
+    for id in ids {
+        sched::join(id);
+    }
+
+    // Interleaved: every thread printed its first line before any other
+    // thread printed its last. Run one after another, they could not.
+    for (a, first) in FIRST.iter().enumerate() {
+        for (b, last) in LAST.iter().enumerate() {
+            assert!(
+                a == b || first.load(Ordering::Relaxed) < last.load(Ordering::Relaxed),
+                "thread {a} started after thread {b} finished"
+            );
+        }
+    }
+    let preemptions = sched::stats().1 - preemptions_before;
+    println!("test=threads: interleaved by {preemptions} preemptions, registers intact");
+}
+
+/// Busy-waits, without yielding, until the tick counter reaches `until`,
+/// with the values seed, seed + 1, ... in x0-x7 and x20-x28 the whole time.
+/// Panics unless all of them survive the preemptions that happen meanwhile.
+/// (x18, x19, x29 and x30 are reserved by the compiler and cannot be asm
+/// operands.)
+fn spin_with_registers(seed: u64, until: u64) {
+    let expected: [u64; 17] = core::array::from_fn(|i| seed + i as u64);
+    let mut r = expected;
+    // SAFETY: the loop only reads the tick counter, an aligned u64 that the
+    // timer interrupt updates; the named registers are only read back.
+    unsafe {
+        asm!(
+            "1:",
+            "ldr {now}, [{ticks}]",
+            "cmp {now}, {until}",
+            "b.lo 1b",
+            ticks = in(reg) timer::tick_counter().as_ptr(),
+            until = in(reg) until,
+            now = out(reg) _,
+            inout("x0") r[0], inout("x1") r[1], inout("x2") r[2], inout("x3") r[3],
+            inout("x4") r[4], inout("x5") r[5], inout("x6") r[6], inout("x7") r[7],
+            inout("x20") r[8], inout("x21") r[9], inout("x22") r[10], inout("x23") r[11],
+            inout("x24") r[12], inout("x25") r[13], inout("x26") r[14], inout("x27") r[15],
+            inout("x28") r[16],
+            options(nostack, readonly),
+        );
+    }
+    assert_eq!(
+        r, expected,
+        "registers changed while the thread was preempted"
+    );
+}
+
+/// The stress test: four threads yield to each other 2 500 times each, at
+/// least 10 000 switches, while carrying state through every yield. Each
+/// compares its result with the same computation done without yielding, and
+/// every yield checks the callee-saved registers (`yield_checking_registers`).
+/// The threads' stacks and records must all be freed afterwards.
+fn switches() {
+    const THREADS: u64 = 4;
+    const ROUNDS: u64 = 2_500;
+
+    /// Mixes the round number into a thread's state. Each thread starts
+    /// from a different seed, so state handed to the wrong thread shows too.
+    fn run(seed: u64, yield_each_round: bool) -> [u64; 3] {
+        let [mut a, mut b, mut c] = [seed, seed.rotate_left(17) ^ 0x5555, !seed];
+        for round in 0..ROUNDS {
+            a = a.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(round);
+            b ^= a.rotate_left(13);
+            c = c.wrapping_add(b).rotate_right(7);
+            if yield_each_round {
+                yield_checking_registers(seed ^ (round << 8));
+            }
+        }
+        [a, b, c]
+    }
+
+    // Warm up with as many threads, so the scheduler's queues have grown to
+    // their size for this test before the heap is measured.
+    let warmup: Vec<ThreadId> = (0..THREADS)
+        .map(|_| sched::spawn("warmup", || {}))
+        .collect();
+    warmup.into_iter().for_each(sched::join);
+
+    let heap_before = heap::stats();
+    let switches_before = sched::stats().0;
+    let ids: Vec<ThreadId> = (0..THREADS)
+        .map(|t| {
+            sched::spawn("switch", move || {
+                let seed = 0x1234_5678 * (t + 1);
+                assert_eq!(
+                    run(seed, true),
+                    run(seed, false),
+                    "thread {t}'s state changed across switches"
+                );
+            })
+        })
+        .collect();
+    ids.into_iter().for_each(sched::join);
+
+    let switches = sched::stats().0 - switches_before;
+    assert!(switches >= THREADS * ROUNDS, "only {switches} switches");
+    assert_eq!(
+        heap::stats(),
+        heap_before,
+        "the threads' memory was not all freed"
+    );
+    println!(
+        "test=switch: {switches} switches between {THREADS} threads; state intact, stacks freed"
+    );
+}
+
+/// Yields from inside an asm block that holds seed, seed + 1, ... in every
+/// callee-saved register, x19 to x29, and panics unless all of them come
+/// back. context_switch must restore them for each thread.
+///
+/// Without this, the registers would go untested: a debug build keeps Rust
+/// locals in stack slots, not in callee-saved registers, so a context_switch
+/// that dropped x21 and x22 passed every other test.
+fn yield_checking_registers(seed: u64) {
+    extern "C" fn yield_now() {
+        sched::yield_now();
+    }
+    let expected: [u64; 11] = core::array::from_fn(|i| seed + i as u64);
+    let mut r = expected; // r[0] for x19, r[10] for x29, carried in x9, x10
+    // SAFETY: x19 and x29 belong to the compiler, so their values are kept
+    // on the stack (16 bytes, keeping SP aligned) and put back before the
+    // asm ends. The call follows the C ABI, declared by clobber_abi. x9 and
+    // x10 carry the values for x19 and x29 in and out: read before the call,
+    // written after it, so the call clobbering them does no harm.
+    unsafe {
+        asm!(
+            "stp x19, x29, [sp, #-16]!",
+            "mov x19, x9",
+            "mov x29, x10",
+            "bl {yield_now}",
+            "mov x9, x19",
+            "mov x10, x29",
+            "ldp x19, x29, [sp], #16",
+            yield_now = sym yield_now,
+            inout("x9") r[0],
+            inout("x10") r[10],
+            inout("x20") r[1], inout("x21") r[2], inout("x22") r[3], inout("x23") r[4],
+            inout("x24") r[5], inout("x25") r[6], inout("x26") r[7], inout("x27") r[8],
+            inout("x28") r[9],
+            clobber_abi("C"),
+        );
+    }
+    assert_eq!(r, expected, "callee-saved registers changed across a yield");
+}
+
+// --- M6: userspace, isolation and capabilities ------------------------------
+
+/// Spawns two EL0 processes with separate TTBR0_EL1 address spaces and ASIDs.
+/// First soils and frees 16 physical frames with 0xAA to prove user processes
+/// receive zeroed frames; then verifies output, register preservation across
+/// SVC/switches, address-space isolation at the same VA, and zero frame/heap
+/// leaks after reclamation.
+fn user_processes() {
+    // Warm up scheduler and process Vecs so their capacities settle before we
+    // measure heap usage.
+    let warmup = process::spawn(
+        "warmup",
+        user::worker(),
+        1,
+        CapabilityTable::with_console_write(),
+        b'W' as u64,
+    );
+    assert_eq!(process::wait(warmup), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+    let heap_before = heap::stats();
+
+    // Dirty 16 frames with 0xAA and free them (LIFO), so the upcoming
+    // processes allocate those exact recycled frames and must see all zeroes.
+    {
+        let mut frames = FRAMES.lock();
+        let mut dirty = [0usize; 16];
+        for slot in &mut dirty {
+            let pa = frames.alloc().expect("out of frames");
+            // SAFETY: exclusive ownership of this RAM frame.
+            unsafe { (mm::phys_to_virt(pa) as *mut u8).write_bytes(0xaa, PAGE_SIZE) };
+            *slot = pa;
+        }
+        for pa in dirty {
+            // SAFETY: just allocated from `frames`, now unused.
+            unsafe { frames.free(pa) };
+        }
+    }
+
+    let pid_a = process::spawn(
+        "worker-A",
+        user::worker(),
+        1,
+        CapabilityTable::with_console_write(),
+        b'A' as u64,
+    );
+    let pid_b = process::spawn(
+        "worker-B",
+        user::worker(),
+        1,
+        CapabilityTable::with_console_write(),
+        b'B' as u64,
+    );
+    assert_ne!(pid_a, pid_b);
+    assert_eq!(process::wait(pid_a), ExitStatus::Exited(0));
+    assert_eq!(process::wait(pid_b), ExitStatus::Exited(0));
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "user process frames or page tables leaked"
+    );
+    assert_eq!(
+        heap::stats(),
+        heap_before,
+        "user process heap memory leaked"
+    );
+    println!("test=user: two EL0 processes isolated, zeroed frames, registers intact, reclaimed");
+}
+
+/// Spawns two EL0 processes that busy-loop without yielding or sleeping,
+/// verifying that timer IRQs from EL0 (vector slot 9) preempt user code and
+/// preserve user registers.
+fn user_preempt() {
+    const ITERS: u64 = 20_000_000;
+    let preemptions_before = sched::stats().1;
+    let p1 = process::spawn(
+        "spin-1",
+        user::preempt(),
+        0,
+        CapabilityTable::empty(),
+        ITERS,
+    );
+    let p2 = process::spawn(
+        "spin-2",
+        user::preempt(),
+        0,
+        CapabilityTable::empty(),
+        ITERS,
+    );
+    assert_eq!(process::wait(p1), ExitStatus::Exited(0));
+    assert_eq!(process::wait(p2), ExitStatus::Exited(0));
+    let preemptions = sched::stats().1 - preemptions_before;
+    assert!(preemptions > 0, "EL0 spin loops were never preempted");
+    println!("test=user_preempt: EL0 preempted {preemptions} times, registers intact");
+}
+
+/// Spawns a healthy EL0 worker alongside five adversarial EL0 processes that
+/// violate different hardware security boundaries:
+/// 1. Reading kernel memory (TTBR1_EL1, AP[1]=0)
+/// 2. Writing own executable code (W^X, AP_RO)
+/// 3. Executing code on the stack (W^X, UXN=1)
+/// 4. Overflowing into the unmapped stack guard page
+/// 5. Executing a privileged `mrs sctlr_el1` instruction from EL0
+///
+/// Every offending process must be killed with the expected ESR/FAR while the
+/// healthy sibling finishes cleanly, and all frames must be reclaimed.
+fn user_faults() {
+    // Warm up allocator capacities.
+    let warmup = process::spawn(
+        "warmup",
+        user::worker(),
+        1,
+        CapabilityTable::with_console_write(),
+        b'W' as u64,
+    );
+    assert_eq!(process::wait(warmup), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+
+    let healthy = process::spawn(
+        "healthy",
+        user::worker(),
+        1,
+        CapabilityTable::with_console_write(),
+        b'H' as u64,
+    );
+    let p_kern = process::spawn(
+        "touch-kernel",
+        user::touch_kernel(),
+        0,
+        CapabilityTable::empty(),
+        0,
+    );
+    let p_code = process::spawn(
+        "write-code",
+        user::write_code(),
+        0,
+        CapabilityTable::empty(),
+        0,
+    );
+    let p_exec = process::spawn(
+        "exec-stack",
+        user::exec_stack(),
+        0,
+        CapabilityTable::empty(),
+        0,
+    );
+    let p_guard = process::spawn(
+        "stack-guard",
+        user::stack_overflow(),
+        0,
+        CapabilityTable::empty(),
+        0,
+    );
+    let p_priv = process::spawn(
+        "priv-insn",
+        user::priv_insn(),
+        0,
+        CapabilityTable::empty(),
+        0,
+    );
+
+    // 1. Touching kernel RAM: EC 0x24 (EL0 data abort), read, permission fault level 3.
+    let kernel_ram = (platform::KERNEL_VIRT_OFFSET + platform::RAM_BASE) as u64;
+    match process::wait(p_kern) {
+        ExitStatus::Killed { esr, far } => {
+            assert_eq!((esr >> 26) & 0x3f, 0x24, "touch-kernel EC");
+            assert_eq!(esr & 0x3f, 0x0f, "touch-kernel DFSC (perm fault L3)");
+            assert_eq!(far, kernel_ram, "touch-kernel FAR");
+        }
+        other => panic!("touch-kernel was not killed: {other:?}"),
+    }
+
+    // 2. Writing own .text: EC 0x24, WnR=1, permission fault level 3.
+    match process::wait(p_code) {
+        ExitStatus::Killed { esr, far } => {
+            assert_eq!((esr >> 26) & 0x3f, 0x24, "write-code EC");
+            assert_ne!(esr & (1 << 6), 0, "write-code WnR");
+            assert_eq!(esr & 0x3f, 0x0f, "write-code DFSC (perm fault L3)");
+            assert_eq!(far, platform::USER_CODE_BASE as u64, "write-code FAR");
+        }
+        other => panic!("write-code was not killed: {other:?}"),
+    }
+
+    // 3. Executing stack: EC 0x20 (EL0 instruction abort), permission fault level 3 (UXN).
+    match process::wait(p_exec) {
+        ExitStatus::Killed { esr, .. } => {
+            assert_eq!((esr >> 26) & 0x3f, 0x20, "exec-stack EC");
+            assert_eq!(esr & 0x3f, 0x0f, "exec-stack IFSC (perm fault L3)");
+        }
+        other => panic!("exec-stack was not killed: {other:?}"),
+    }
+
+    // 4. Stack guard page: EC 0x24, WnR=1, translation fault level 3.
+    let guard_addr = (platform::USER_STACK_TOP - platform::USER_STACK_PAGES * PAGE_SIZE - 8) as u64;
+    match process::wait(p_guard) {
+        ExitStatus::Killed { esr, far } => {
+            assert_eq!((esr >> 26) & 0x3f, 0x24, "stack-guard EC");
+            assert_ne!(esr & (1 << 6), 0, "stack-guard WnR");
+            assert_eq!(esr & 0x3f, 0x07, "stack-guard DFSC (trans fault L3)");
+            assert_eq!(far, guard_addr, "stack-guard FAR");
+        }
+        other => panic!("stack-guard was not killed: {other:?}"),
+    }
+
+    // 5. Privileged MRS SCTLR_EL1 from EL0: trapped (EC 0x18 or 0x00).
+    match process::wait(p_priv) {
+        ExitStatus::Killed { esr, .. } => {
+            let ec = (esr >> 26) & 0x3f;
+            assert!(ec == 0x18 || ec == 0x00, "priv-insn unexpected EC {ec:#x}");
+        }
+        other => panic!("priv-insn was not killed: {other:?}"),
+    }
+
+    // Healthy sibling kept running and exited 0 despite all 5 faults.
+    assert_eq!(process::wait(healthy), ExitStatus::Exited(0));
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after killing faulting processes"
+    );
+    println!(
+        "test=user_fault: 5 boundary violations killed, healthy sibling survived, frames reclaimed"
+    );
+}
+
+/// Tests syscall security checks: confused-deputy kernel/null/overflow/partial
+/// pointers, ungranted handles, read-only vs missing capabilities, unknown
+/// syscalls, and `copy_to_user` refusing read-only user code pages.
+fn user_caps() {
+    let p_bad = process::spawn(
+        "bad-syscalls",
+        user::bad_syscalls(),
+        0,
+        CapabilityTable::with_console_write(),
+        0,
+    );
+    assert_eq!(process::wait(p_bad), ExitStatus::Exited(0));
+
+    // Process with zero capabilities: write(1, ...) must return EBADF.
+    let p_none = process::spawn(
+        "no-caps",
+        user::cap_denied(),
+        0,
+        CapabilityTable::empty(),
+        EBADF as u64,
+    );
+    assert_eq!(process::wait(p_none), ExitStatus::Exited(0));
+
+    // Process with READ-only console capability: write(1, ...) must return EPERM.
+    let mut ro_caps = CapabilityTable::empty();
+    ro_caps.insert_at(
+        CAP_CONSOLE_OUT,
+        Capability {
+            resource: Resource::Console,
+            rights: Rights::READ,
+        },
+    );
+    let p_ro = process::spawn("ro-caps", user::cap_denied(), 0, ro_caps, EPERM as u64);
+    assert_eq!(process::wait(p_ro), ExitStatus::Exited(0));
+
+    // Direct check of copy_to_user permission enforcement: writing to read-only
+    // USER_TEXT or kernel memory must fail; writing to USER_DATA must succeed.
+    let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES).unwrap();
+    space
+        .map_code(platform::USER_CODE_BASE, user::worker())
+        .unwrap();
+    space.map_zeroed_data(platform::USER_DATA_BASE, 1).unwrap();
+    assert!(
+        space
+            .copy_to_user(platform::USER_CODE_BASE, b"nope")
+            .is_err()
+    );
+    assert!(
+        space
+            .copy_to_user(platform::KERNEL_VIRT_OFFSET + platform::RAM_BASE, b"nope")
+            .is_err()
+    );
+    assert!(space.copy_to_user(platform::USER_DATA_BASE, b"ok").is_ok());
+    let mut back = [0u8; 2];
+    space
+        .copy_from_user(platform::USER_DATA_BASE, &mut back)
+        .unwrap();
+    assert_eq!(&back, b"ok");
+    drop(space);
+
+    println!("test=user_caps: capabilities and user pointer checks enforced");
+}

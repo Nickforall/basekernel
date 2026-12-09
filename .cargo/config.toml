@@ -1,0 +1,7 @@
+[build]
+target = "aarch64-unknown-none-softfloat"
+
+# `cargo run` hands the built ELF to QEMU. Cargo appends the kernel path and
+# then anything after `--`, so `cargo run -- -s -S` waits for a debugger.
+[target.aarch64-unknown-none-softfloat]
+runner = "qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -semihosting -kernel"

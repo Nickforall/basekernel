@@ -1,0 +1,22 @@
+[package]
+name = "basekernel"
+version = "0.1.0"
+edition = "2024"
+
+# No dependencies, on purpose. See AGENTS.md.
+[dependencies]
+
+[[bin]]
+name = "basekernel"
+path = "src/main.rs"
+# There is no std, so cargo's test and bench harnesses cannot link.
+# Kernel tests run in QEMU through scripts/test.sh instead.
+test = false
+bench = false
+
+# Without unwinding there is nothing to unwind into; a panic just stops.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
