@@ -8,6 +8,8 @@ extern crate alloc;
 pub use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
 pub const CAP_CONSOLE_OUT: u32 = 1;
+/// The root directory, when the kernel grants it (the shell gets it at boot).
+pub const CAP_ROOT_DIR: u32 = 2;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -15,7 +17,17 @@ pub const RIGHT_EXEC: u32 = 1 << 2;
 pub const RIGHT_WAIT: u32 = 1 << 3;
 
 pub const EPERM: i32 = -1;
+pub const ENOENT: i32 = -2;
 pub const EBADF: i32 = -9;
+pub const EINVAL: i32 = -22;
+pub const EMFILE: i32 = -24;
+
+/// `readdir` writes this many header bytes before the name: `kind: u32`
+/// (`DIRENT_FILE` or `DIRENT_DIR`), then `size: u32` (bytes for a file,
+/// entries for a directory), both little-endian.
+pub const DIRENT_HEADER_LEN: usize = 8;
+pub const DIRENT_FILE: u32 = 0;
+pub const DIRENT_DIR: u32 = 1;
 
 #[repr(C)]
 pub struct CapSpec {
@@ -35,6 +47,14 @@ unsafe extern "C" {
     pub fn uptime() -> i64;
     pub fn spawn(file_handle: u32, specs: *const CapSpec, cap_count: usize) -> i32;
     pub fn wait(proc_handle: u32) -> i32;
+    /// Writes entry `index` of `dir` to `buf` (header, then name) and returns
+    /// the record length, 0 past the last entry, or `EINVAL` if `buf` is too small.
+    pub fn readdir(dir: u32, index: u32, buf: *mut u8, len: usize) -> i32;
+    /// Opens entry `name` of `dir` with `rights` (a subset of the directory's)
+    /// and returns the new handle. One name, not a path.
+    pub fn open(dir: u32, name: *const u8, name_len: usize, rights: u32) -> i32;
+    /// Frees `handle`'s slot. Process handles are refused: `wait` on them.
+    pub fn close(handle: u32) -> i32;
 }
 
 pub fn print(s: &str) {

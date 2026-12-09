@@ -17,6 +17,7 @@
 //!   referenced through a handle in the process's `CapabilityTable`.
 
 use crate::arch::sysreg;
+use crate::fs::{self, ROOT_DIRECTORY};
 use crate::mm::frame::{FRAMES, FrameAllocator};
 use crate::mm::paging::{
     self, DESC_AP_RO, DESC_AP_USER, DESC_VALID, Tables, USER_DATA, USER_RODATA, USER_TEXT,
@@ -46,6 +47,9 @@ pub type Pid = usize;
 
 /// Standard handle slot for console output when granted to a process.
 pub const CAP_CONSOLE_OUT: usize = 1;
+
+/// Standard handle slot for Root directory
+pub const CAP_ROOT_DIR: usize = 2;
 
 /// Maximum capability handles per process.
 pub const MAX_CAPS: usize = 16;
@@ -97,7 +101,13 @@ pub enum Resource {
         data: &'static [u8],
     },
     /// A child process spawned by this process (for `SYS_WAIT`).
-    Process { pid: Pid },
+    Process {
+        pid: Pid,
+    },
+    /// A directory in the in-memory file system. READ allows `SYS_READDIR`.
+    /// `SYS_OPEN` mints capabilities for its entries, with rights limited to
+    /// the directory's own, so this is the ceiling for everything below it.
+    Directory(&'static fs::DirectoryEntry),
 }
 
 /// An unforgeable kernel-held handle granting `rights` on `resource`.
@@ -146,6 +156,20 @@ impl CapabilityTable {
             },
         );
         table
+    }
+
+    /// Adds the root directory on `CAP_ROOT_DIR` with READ (list it, open
+    /// entries for reading) and EXEC (open entries to run them). The file
+    /// system is read-only, so WRITE is never granted.
+    pub fn with_fs_root(mut self) -> Self {
+        self.insert_at(
+            CAP_ROOT_DIR,
+            Capability {
+                resource: Resource::Directory(&ROOT_DIRECTORY),
+                rights: Rights::READ.union(Rights::EXEC),
+            },
+        );
+        self
     }
 
     /// Places `cap` at slot `handle`.

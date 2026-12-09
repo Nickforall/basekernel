@@ -892,8 +892,12 @@ fn wasm_trap() {
 /// and waits for it to exit cleanly (`scripts/test.sh` types `ping` + `exit`).
 fn wasm_shell() {
     let sh = fs::find("sh.wasm").expect("sh.wasm missing");
-    let pid = process::spawn_wasm(sh.name, sh.data, CapabilityTable::with_console_rw())
-        .expect("spawn sh.wasm");
+    let pid = process::spawn_wasm(
+        sh.name,
+        sh.data,
+        CapabilityTable::with_console_rw().with_fs_root(),
+    )
+    .expect("spawn sh.wasm");
     assert_eq!(process::wait(pid), ExitStatus::Exited(0));
     println!("test=shell: sh.wasm exited cleanly");
 }

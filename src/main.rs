@@ -68,7 +68,7 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
     let pid = process::spawn_wasm(
         sh.name,
         sh.data,
-        process::CapabilityTable::with_console_rw(),
+        process::CapabilityTable::with_console_rw().with_fs_root(),
     )
     .expect("failed to spawn sh.wasm");
     let _ = process::wait(pid);

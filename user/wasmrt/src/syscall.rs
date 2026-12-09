@@ -15,6 +15,9 @@ const SYS_SPAWN: u64 = 6;
 const SYS_WAIT: u64 = 7;
 const SYS_MEM_GROW: u64 = 8;
 const SYS_UPTIME: u64 = 9;
+const SYS_READDIR: u64 = 10;
+const SYS_OPEN: u64 = 11;
+const SYS_CLOSE: u64 = 12;
 
 // Distinct exit codes for WASM traps (128 + kind).
 pub const TRAP_PARSE: i64 = 129;
@@ -79,4 +82,19 @@ pub fn mem_grow(delta_pages: usize) -> i64 {
 pub fn uptime() -> i64 {
     // SAFETY: SYS_UPTIME has no pointer arguments.
     unsafe { raw_syscall4(SYS_UPTIME, 0, 0, 0, 0) }
+}
+
+pub fn readdir(dir_handle: u64, index: u64, ptr: usize, len: usize) -> i64 {
+    // SAFETY: `svc #0` validates `ptr..ptr+len` in EL1 before writing.
+    unsafe { raw_syscall4(SYS_READDIR, dir_handle, index, ptr as u64, len as u64) }
+}
+
+pub fn open(dir_handle: u64, name_ptr: usize, name_len: usize, rights: u64) -> i64 {
+    // SAFETY: `svc #0` validates `name_ptr..name_ptr+name_len` in EL1.
+    unsafe { raw_syscall4(SYS_OPEN, dir_handle, name_ptr as u64, name_len as u64, rights) }
+}
+
+pub fn close(handle: u64) -> i64 {
+    // SAFETY: SYS_CLOSE has no pointer arguments.
+    unsafe { raw_syscall4(SYS_CLOSE, handle, 0, 0, 0) }
 }

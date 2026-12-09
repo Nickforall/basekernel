@@ -384,6 +384,29 @@ impl Vm {
                 let ret = syscall::wait(proc_handle as u64);
                 self.push(ret as u32 as u64)?;
             }
+            HostFn::ReadDir => {
+                let len = self.pop_u32()?;
+                let ptr = self.pop_u32()?;
+                let index = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(ptr, len)?;
+                let ret = syscall::readdir(handle as u64, index as u64, addr, len as usize);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Open => {
+                let rights = self.pop_u32()?;
+                let name_len = self.pop_u32()?;
+                let name_ptr = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(name_ptr, name_len)?;
+                let ret = syscall::open(handle as u64, addr, name_len as usize, rights as u64);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Close => {
+                let handle = self.pop_u32()?;
+                let ret = syscall::close(handle as u64);
+                self.push(ret as u32 as u64)?;
+            }
         }
         Ok(())
     }

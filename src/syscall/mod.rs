@@ -9,6 +9,7 @@
 use crate::arch::trap::TrapFrame;
 use crate::console;
 use crate::drivers::timer;
+use crate::fs::Entry;
 use crate::process::{self, Capability, CapabilityTable, ExitStatus, MAX_CAPS, Resource, Rights};
 use crate::sched;
 
@@ -23,9 +24,13 @@ pub const SYS_SPAWN: u64 = 6;
 pub const SYS_WAIT: u64 = 7;
 pub const SYS_MEM_GROW: u64 = 8;
 pub const SYS_UPTIME: u64 = 9;
+pub const SYS_READDIR: u64 = 10;
+pub const SYS_OPEN: u64 = 11;
+pub const SYS_CLOSE: u64 = 12;
 
 // Negative error codes returned in x0.
 pub const EPERM: i64 = -1;
+pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
 pub const ENOMEM: i64 = -12;
 pub const EFAULT: i64 = -14;
@@ -36,6 +41,17 @@ pub const ENOSYS: i64 = -38;
 /// Maximum bytes accepted by a single `SYS_WRITE` or `SYS_READ` call. Bounds
 /// kernel stack work and prevents a process from monopolizing the CPU.
 const MAX_IO_LEN: usize = 4096;
+
+/// Longest name `SYS_OPEN` accepts. Bounds the kernel stack buffer it is
+/// copied into.
+const MAX_NAME_LEN: usize = 64;
+
+/// A `SYS_READDIR` record is this header followed by the entry's name:
+/// `kind: u32` (`DIRENT_FILE` or `DIRENT_DIR`) and `size: u32` (bytes for a
+/// file, entries for a directory), both little-endian.
+const DIRENT_HEADER_LEN: usize = 8;
+const DIRENT_FILE: u32 = 0;
+const DIRENT_DIR: u32 = 1;
 
 /// Dispatches an `svc #0` from EL0, updating `frame.x[0]` with the result
 /// (unless the syscall is `exit`, which never returns).
@@ -78,6 +94,15 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         SYS_UPTIME => {
             frame.x[0] = timer::ticks();
+        }
+        SYS_READDIR => {
+            frame.x[0] = sys_readdir(a0, a1, a2 as usize, a3 as usize) as u64;
+        }
+        SYS_OPEN => {
+            frame.x[0] = sys_open(a0, a1 as usize, a2 as usize, a3) as u64;
+        }
+        SYS_CLOSE => {
+            frame.x[0] = sys_close(a0) as u64;
         }
         _ => {
             frame.x[0] = ENOSYS as u64;
@@ -371,5 +396,159 @@ fn sys_mem_grow(delta_wasm_pages: usize) -> i64 {
     match proc.address_space.lock().grow_wasm_memory(delta_wasm_pages) {
         Ok(old_pages) => old_pages as i64,
         Err(()) => ENOMEM,
+    }
+}
+
+/// `readdir(dir_handle, index, buf, len) -> record_len | 0 at end | -errno`
+///
+/// Requires a `Resource::Directory` with `Rights::READ`. Writes entry number
+/// `index` to `buf` as a `DIRENT_HEADER_LEN`-byte header (kind, size)
+/// followed by its name, and returns the record's length. An `index` past the
+/// last entry returns 0. A `buf` too small for the whole record returns
+/// `EINVAL` rather than a truncated name.
+fn sys_readdir(dir_handle: u64, index: u64, buf_va: usize, len: usize) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(dir_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::Directory(dir) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::READ) {
+        return EPERM;
+    }
+
+    let Some(entry) = usize::try_from(index).ok().and_then(|i| dir.entries.get(i)) else {
+        return 0;
+    };
+    let (kind, size) = match entry {
+        Entry::File(f) => (DIRENT_FILE, f.data.len()),
+        Entry::Directory(d) => (DIRENT_DIR, d.entries.len()),
+    };
+    let name = entry.name().as_bytes();
+    let record_len = DIRENT_HEADER_LEN + name.len();
+    if record_len > len || record_len > MAX_IO_LEN {
+        return EINVAL;
+    }
+
+    let mut header = [0u8; DIRENT_HEADER_LEN];
+    header[..4].copy_from_slice(&kind.to_le_bytes());
+    header[4..].copy_from_slice(&u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes());
+
+    let space = proc.address_space.lock();
+    if space.copy_to_user(buf_va, &header).is_err()
+        || space
+            .copy_to_user(buf_va + DIRENT_HEADER_LEN, name)
+            .is_err()
+    {
+        return EFAULT;
+    }
+    record_len as i64
+}
+
+/// `open(dir_handle, name, name_len, rights) -> handle | -errno`
+///
+/// Looks up `name` in a `Resource::Directory` and puts a new capability for
+/// it in the lowest free slot: `Resource::File` for a file,
+/// `Resource::Directory` for a subdirectory. The new capability gets exactly
+/// `rights`, which must be a subset of the directory's rights, so rights only
+/// shrink on the way down the tree.
+///
+/// `name` is one entry name, not a path: `a/b` and `..` match nothing, so a
+/// directory capability reaches its own subtree and nothing above it. Opening
+/// needs no READ on the directory, only the rights being asked for: with EXEC
+/// alone a process can open a known program by name but cannot list.
+fn sys_open(dir_handle: u64, name_va: usize, name_len: usize, rights: u64) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(dir_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::Directory(dir) = cap.resource else {
+        return EPERM;
+    };
+    // Rights is a 32-bit mask; any higher bit cannot be granted.
+    let Ok(rights) = u32::try_from(rights) else {
+        return EPERM;
+    };
+    let wanted = Rights::from_bits(rights);
+    if !cap.rights.contains(wanted) {
+        return EPERM;
+    }
+
+    if name_len > MAX_NAME_LEN {
+        return EINVAL;
+    }
+    if name_len == 0 {
+        return ENOENT;
+    }
+    let mut name_buf = [0u8; MAX_NAME_LEN];
+    if proc
+        .address_space
+        .lock()
+        .copy_from_user(name_va, &mut name_buf[..name_len])
+        .is_err()
+    {
+        return EFAULT;
+    }
+    // Every entry name is a `&str`, so bytes that are not UTF-8 match nothing.
+    let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) else {
+        return ENOENT;
+    };
+    let Some(entry) = dir.find(name) else {
+        return ENOENT;
+    };
+
+    let resource = match entry {
+        Entry::File(f) => Resource::File {
+            name: f.name,
+            data: f.data,
+        },
+        Entry::Directory(d) => Resource::Directory(d),
+    };
+    match proc.caps.lock().insert_free(Capability {
+        resource,
+        rights: wanted,
+    }) {
+        Some(handle) => handle as i64,
+        None => EMFILE,
+    }
+}
+
+/// `close(handle) -> 0 | -errno`
+///
+/// Empties `handle`'s slot so it can be reused. A `Resource::Process` handle
+/// is refused with `EPERM`: `process::wait` is the only thing that removes a
+/// process's record, so dropping the handle would leak the child's record.
+/// Use `SYS_WAIT`, which consumes it.
+fn sys_close(handle: u64) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+    let Ok(idx) = usize::try_from(handle) else {
+        return EBADF;
+    };
+    let mut caps = proc.caps.lock();
+    match caps.get(idx) {
+        None => EBADF,
+        Some(Capability {
+            resource: Resource::Process { .. },
+            ..
+        }) => EPERM,
+        Some(_) => {
+            caps.remove(idx);
+            0
+        }
     }
 }

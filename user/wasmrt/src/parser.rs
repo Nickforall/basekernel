@@ -85,6 +85,9 @@ pub enum HostFn {
     Uptime,
     Spawn,
     Wait,
+    ReadDir,
+    Open,
+    Close,
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +363,9 @@ impl Module {
                 b"uptime" => HostFn::Uptime,
                 b"spawn" => HostFn::Spawn,
                 b"wait" => HostFn::Wait,
+                b"readdir" => HostFn::ReadDir,
+                b"open" => HostFn::Open,
+                b"close" => HostFn::Close,
                 _ => return Err(TRAP_PARSE),
             };
             self.imports[self.import_count] = ImportFunc { type_idx, host };
