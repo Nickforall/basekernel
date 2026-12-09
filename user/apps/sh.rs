@@ -58,12 +58,19 @@ pub extern "C" fn _start() -> i32 {
             continue;
         }
 
-        let cmd = Command::new(args[0], &args[..args.len()]);
+        let cmd = Command::new(args[0], &args[1..args.len()]);
 
         match cmd.name {
             "ping" => print("pong\n"),
             "echo" => {
-                print(cmd.args[1]);
+                if cmd.args.is_empty() {
+                    print("echo: no arguments\n");
+                    continue;
+                }
+                for arg in cmd.args {
+                    print(arg);
+                    print(" ");
+                }
                 print("\n");
             }
             "exit" => {
