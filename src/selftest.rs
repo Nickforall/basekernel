@@ -58,6 +58,7 @@ pub fn run_requested() -> bool {
             "wasm_delegation" => wasm_delegation(),
             "wasm_trap" => wasm_trap(),
             "page_oom" => page_table_out_of_frames(),
+            "proc_exhaust" => proc_exhaust(),
             "shell" => wasm_shell(),
             _ => panic!("unknown test: {name}"),
         }
@@ -997,6 +998,97 @@ fn page_table_out_of_frames() {
     );
     println!(
         "test=page_oom: mapping and memory growth failed cleanly with no frames for page tables"
+    );
+}
+
+/// Tests the thread limit and the reaping of orphaned children's records.
+///
+/// With IRQs masked, so nothing runs yet, spawns `storm.wasm` and then
+/// sleeping `hog.wasm`s until only `STORM_ROOM` thread slots are left. Storm
+/// runs first. It spawns a quick child that it never waits for, then hogs
+/// until `SYS_SPAWN` refuses, and that refusal must be `ENOMEM`. Storm then
+/// exits without waiting, which orphans all its children. Once every thread
+/// is gone, the process records, threads and frames must be back where they
+/// started.
+fn proc_exhaust() {
+    const STORM_ROOM: usize = 4;
+    let storm = fs::find("storm.wasm").expect("storm.wasm missing");
+    let hog = fs::find("hog.wasm").expect("hog.wasm missing");
+    let child = fs::find("child.wasm").expect("child.wasm missing");
+
+    // Warm up the shared runtime frames before measuring.
+    let warm = process::spawn_wasm(
+        child.name,
+        child.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup child.wasm");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+    let threads_before = sched::thread_count();
+    let records_before = process::record_count();
+
+    let mut storm_caps = CapabilityTable::with_console_write();
+    for (slot, file) in [(2, hog), (3, child)] {
+        storm_caps.insert_at(
+            slot,
+            Capability {
+                resource: Resource::File {
+                    name: file.name,
+                    data: file.data,
+                },
+                rights: Rights::EXEC,
+            },
+        );
+    }
+
+    let saved = daif::save_and_mask_irq();
+    let p_storm =
+        process::spawn_wasm(storm.name, storm.data, storm_caps).expect("spawn storm.wasm");
+    let mut hogs = Vec::new();
+    while sched::thread_count() < sched::MAX_THREADS - STORM_ROOM {
+        hogs.push(
+            process::spawn_wasm(hog.name, hog.data, CapabilityTable::empty())
+                .expect("spawn hog.wasm below the thread limit"),
+        );
+    }
+    let (heap_free, _) = heap::stats();
+    daif::restore(saved);
+    assert!(
+        heap_free >= mm::HEAP_SIZE / 2,
+        "only {heap_free} bytes of heap left near the thread limit"
+    );
+
+    assert_eq!(
+        process::wait(p_storm),
+        ExitStatus::Exited(0),
+        "storm.wasm did not get ENOMEM at the thread limit"
+    );
+    for pid in hogs {
+        assert_eq!(process::wait(pid), ExitStatus::Exited(0));
+    }
+    // Storm's own children still run; nobody can wait for them. Their
+    // records go when they exit, and their threads at the next switch.
+    let deadline = timer::ticks() + 5 * timer::TICK_HZ;
+    while sched::thread_count() > threads_before {
+        assert!(timer::ticks() < deadline, "storm's children never exited");
+        sched::sleep_ticks(1);
+    }
+
+    assert_eq!(
+        process::record_count(),
+        records_before,
+        "orphaned children's process records leaked"
+    );
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after hitting the thread limit"
+    );
+    println!(
+        "test=proc_exhaust: spawns past {} threads got ENOMEM, orphans reaped, all memory back",
+        sched::MAX_THREADS
     );
 }
 

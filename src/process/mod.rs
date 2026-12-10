@@ -650,10 +650,27 @@ pub struct Process {
     pub caps: SpinLock<CapabilityTable>,
 }
 
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Wait handles still in the table belong to children this process
+        // never waited for. Nobody else can wait for them (`SYS_SPAWN` does
+        // not delegate wait handles), so their records must not outlive them.
+        for cap in self.caps.lock().slots.iter().flatten() {
+            if let Resource::Process { pid } = cap.resource {
+                orphan(pid);
+            }
+        }
+    }
+}
+
 struct ProcessRecord {
     pid: Pid,
     thread_id: Option<ThreadId>,
     status: Option<ExitStatus>,
+    /// Nothing can wait for this process any more: the one holder of its
+    /// wait handle is gone. `record_exit` drops the record instead of
+    /// storing the status.
+    orphaned: bool,
 }
 
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
@@ -733,6 +750,10 @@ fn shared_wasmrt_frames() -> Result<(Vec<usize>, Vec<usize>), &'static str> {
 /// (`r-x` text, `r--` rodata), private zeroed interpreter `.data`/`.bss` and
 /// 32 KiB stack (above an unmapped guard page), and the `.wasm` binary mapped
 /// read-only (`r--`) at `USER_WASM_BASE`. Passes `wasm_bytes.len()` in `x0`.
+///
+/// Fails, leaving no ASID, frame, stack or record behind, when ASIDs, frames
+/// or thread slots (`sched::MAX_THREADS`) run out. `SYS_SPAWN` returns that
+/// as `ENOMEM`.
 pub fn spawn_wasm(
     name: &'static str,
     wasm_bytes: &[u8],
@@ -774,15 +795,28 @@ pub fn spawn_wasm(
         pid,
         thread_id: None,
         status: None,
+        orphaned: false,
     });
 
-    let thread_id = sched::spawn_user(
+    // At the thread limit, or with no heap for a stack, the spawn fails.
+    // `spawn_user` has then dropped `process` and its address space, so only
+    // the record is left to undo.
+    let thread_id = match sched::spawn_user(
         name,
         process,
         wasmrt_image::ENTRY_VA as u64,
         USER_STACK_TOP as u64,
         wasm_bytes.len() as u64,
-    );
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            let mut procs = PROCESSES.lock();
+            if let Some(idx) = procs.iter().position(|r| r.pid == pid) {
+                procs.swap_remove(idx);
+            }
+            return Err(err);
+        }
+    };
 
     let mut procs = PROCESSES.lock();
     if let Some(rec) = procs.iter_mut().find(|r| r.pid == pid) {
@@ -835,6 +869,7 @@ pub fn spawn(
         pid,
         thread_id: None,
         status: None,
+        orphaned: false,
     });
 
     let thread_id = sched::spawn_user(
@@ -843,7 +878,8 @@ pub fn spawn(
         USER_CODE_BASE as u64,
         USER_STACK_TOP as u64,
         arg0,
-    );
+    )
+    .expect("making the user thread failed");
 
     let mut procs = PROCESSES.lock();
     if let Some(rec) = procs.iter_mut().find(|r| r.pid == pid) {
@@ -853,11 +889,37 @@ pub fn spawn(
 }
 
 /// Records `status` for `pid`.
+/// Records `status` for `pid`, or drops the record if nothing can wait for
+/// it any more.
 fn record_exit(pid: Pid, status: ExitStatus) {
     let mut procs = PROCESSES.lock();
-    if let Some(rec) = procs.iter_mut().find(|r| r.pid == pid) {
-        rec.status = Some(status);
+    if let Some(idx) = procs.iter().position(|r| r.pid == pid) {
+        if procs[idx].orphaned {
+            procs.swap_remove(idx);
+        } else {
+            procs[idx].status = Some(status);
+        }
     }
+}
+
+/// Notes that nothing can wait for `pid` any more: its wait handle went with
+/// the process that held it. Drops the record if the process has already
+/// exited, and otherwise has `record_exit` drop it.
+fn orphan(pid: Pid) {
+    let mut procs = PROCESSES.lock();
+    if let Some(idx) = procs.iter().position(|r| r.pid == pid) {
+        if procs[idx].status.is_some() {
+            procs.swap_remove(idx);
+        } else {
+            procs[idx].orphaned = true;
+        }
+    }
+}
+
+/// How many process records exist: running processes, plus exited ones
+/// that their parent has yet to wait for.
+pub fn record_count() -> usize {
+    PROCESSES.lock().len()
 }
 
 /// Ends the currently running user process cleanly with `code`. Never returns.

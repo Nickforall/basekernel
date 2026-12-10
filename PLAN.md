@@ -18,7 +18,7 @@ A from-scratch hobby kernel for 64-bit ARM, written in Rust with hand-written as
 | Kernel address space | Everything at physical + `0xFFFF_0000_0000_0000`: the kernel image, all of RAM, the devices. Lower half empty until M6 | One translation (`mm::phys_to_virt`); the image is part of the RAM mapping |
 | Boot page tables | Two static 1 GB blocks in boot.S's rodata; Rust then builds 4 KB-page tables and switches with break-before-make | Rust holds absolute upper-half addresses, so it must not run before the MMU is on |
 | Kernel heap | Fixed 4 MiB after the kernel image; first-fit free list that merges neighbours | Smallest allocator that reuses memory; growth can come later |
-| Scheduling | Round robin, one-tick (10 ms) slices, preemption in the timer IRQ after the EOI; 16 KiB heap stacks with a canary | Simplest policy that shows preemption; SpinLocks mask IRQs, so a lock holder is never preempted |
+| Scheduling | Round robin, one-tick (10 ms) slices, preemption in the timer IRQ after the EOI; 16 KiB heap stacks with a canary; at most 64 threads (`MAX_THREADS`), so EL0 spawns get `ENOMEM` long before the heap runs out | Simplest policy that shows preemption; SpinLocks mask IRQs, so a lock holder is never preempted |
 | Userspace & security | Two-ring isolation: every process runs in EL0 with its own `TTBR0_EL1` (ASID, W^X, `PXN=1`, guard pages, zeroed frames) and a kernel-enforced capability table; M7 runs a zero-JIT WASM interpreter in EL0 so every user program is `.wasm` and EL1 parses no untrusted bytecode | Defense in depth with a tiny EL1 TCB: hardware isolation contains runtime bugs, WASM CFI/sandboxing contains app bugs, capabilities remove ambient authority |
 
 ### How Rust and assembly split

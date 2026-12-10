@@ -21,6 +21,8 @@ const APPS: &[&str] = &[
     "oob",
     "sh",
     "delegator",
+    "hog",
+    "storm",
 ];
 
 fn main() {

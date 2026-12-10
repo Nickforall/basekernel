@@ -1,9 +1,10 @@
 //! A kernel thread: its saved registers, its stack, and its state.
 
 use crate::process::Process;
-use alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use alloc::alloc::{Layout, alloc, dealloc};
 use alloc::sync::Arc;
 use core::mem::offset_of;
+use core::sync::atomic::Ordering;
 
 /// The registers `context_switch` (arch/switch.S) saves for a thread that is
 /// not running: the callee-saved ones, which survive a function call. The
@@ -48,15 +49,16 @@ const STACK_LAYOUT: Layout = match Layout::from_size_align(STACK_SIZE, 16) {
 };
 
 impl Stack {
-    pub fn new() -> Self {
+    /// A fresh 16 KiB stack, or None if the kernel heap has no room for one.
+    pub fn new() -> Option<Self> {
         // SAFETY: STACK_LAYOUT has a non-zero size.
         let bottom = unsafe { alloc(STACK_LAYOUT) };
         if bottom.is_null() {
-            handle_alloc_error(STACK_LAYOUT);
+            return None;
         }
         // SAFETY: the allocation is ours and 16-byte aligned.
         unsafe { (bottom as *mut u64).write(STACK_CANARY) };
-        Self { bottom }
+        Some(Self { bottom })
     }
 
     /// The initial stack pointer: one past the highest byte.
@@ -108,4 +110,11 @@ pub struct Thread {
     pub stack: Option<Stack>,
     /// Some for an EL0 user process thread; None for kernel threads.
     pub process: Option<Arc<Process>>,
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // Gives back this record's place under sched::MAX_THREADS.
+        super::THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
 }

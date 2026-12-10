@@ -81,10 +81,24 @@ static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
+/// How many thread records may exist before `spawn_user` refuses. Each
+/// thread has a 16 KiB stack on the 4 MiB kernel heap. Without a limit, a
+/// process tree that keeps spawning fills the heap, and the next allocation
+/// anywhere in the kernel aborts EL1. 64 stacks take 1 MiB. Kernel threads
+/// count towards the limit but are never refused: the kernel decides how
+/// many it makes.
+pub const MAX_THREADS: usize = 64;
+
+/// Thread records that exist now, including exited ones whose stacks are
+/// not freed yet. Raised when a record is made (`init`, `new_thread`) and
+/// lowered when one is dropped (`Thread`'s `Drop`, in thread.rs).
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
 /// Turns the code running now (kmain, on the boot stack) into thread 0,
 /// "boot", and creates the idle thread. Call after the heap is set up and
 /// before the timer starts ticking.
 pub fn init() {
+    THREADS.fetch_add(1, Ordering::Relaxed);
     let boot = Box::new(Thread {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name: "boot",
@@ -102,7 +116,9 @@ pub fn init() {
             }
         })),
         None,
-    );
+        usize::MAX,
+    )
+    .expect("making the idle thread");
 
     let mut s = SCHEDULER.lock();
     assert!(s.current.is_none(), "sched::init called twice");
@@ -112,27 +128,42 @@ pub fn init() {
 }
 
 /// Starts a new kernel thread running `f`. It runs once the scheduler gets to
-/// it; when `f` returns, the thread exits.
+/// it; when `f` returns, the thread exits. Panics if the heap has no room
+/// for its stack: only the kernel makes kernel threads.
 pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, f: F) -> ThreadId {
-    let thread = new_thread(name, Start::Kernel(Box::new(f)), None);
+    let thread = new_thread(name, Start::Kernel(Box::new(f)), None, usize::MAX)
+        .expect("making a kernel thread");
     let id = thread.id;
     SCHEDULER.lock().ready.push_back(thread);
     id
 }
 
 /// Starts a new thread for an EL0 user process, entering EL0 at `(pc, sp)`
-/// with `x0 = arg0` on its first switch-in.
+/// with `x0 = arg0` on its first switch-in. Fails once `MAX_THREADS` thread
+/// records exist, or if the heap has no room for the stack, so that
+/// `SYS_SPAWN` can return `ENOMEM`. On failure `process` is dropped.
 pub fn spawn_user(
     name: &'static str,
     process: Arc<Process>,
     pc: u64,
     sp: u64,
     arg0: u64,
-) -> ThreadId {
-    let thread = new_thread(name, Start::User { pc, sp, arg0 }, Some(process));
+) -> Result<ThreadId, &'static str> {
+    let thread = new_thread(
+        name,
+        Start::User { pc, sp, arg0 },
+        Some(process),
+        MAX_THREADS,
+    )?;
     let id = thread.id;
     SCHEDULER.lock().ready.push_back(thread);
-    id
+    Ok(id)
+}
+
+/// How many thread records exist now, including exited ones whose stacks
+/// are not freed yet.
+pub fn thread_count() -> usize {
+    THREADS.load(Ordering::Relaxed)
 }
 
 /// Returns a handle to the currently running thread's `Process`, or `None` if
@@ -166,8 +197,25 @@ pub fn current_process_info() -> Option<(Pid, &'static str)> {
 }
 
 /// A Ready thread whose first switch-in starts `start` on a fresh stack.
-fn new_thread(name: &'static str, start: Start, process: Option<Arc<Process>>) -> Box<Thread> {
-    let stack = Stack::new();
+/// Fails if `limit` thread records already exist or the heap has no room
+/// for the stack.
+fn new_thread(
+    name: &'static str,
+    start: Start,
+    process: Option<Arc<Process>>,
+    limit: usize,
+) -> Result<Box<Thread>, &'static str> {
+    // Check and count in one atomic step, so that two spawns racing for the
+    // last slot cannot both get it.
+    THREADS
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .map_err(|_| "thread limit reached")?;
+    let Some(stack) = Stack::new() else {
+        THREADS.fetch_sub(1, Ordering::Relaxed);
+        return Err("no kernel heap for a thread stack");
+    };
     let mut context = Context::default();
     // context_switch "returns" to thread_trampoline with this context's
     // registers; the trampoline hands x19 to thread_start.
@@ -175,14 +223,14 @@ fn new_thread(name: &'static str, start: Start, process: Option<Arc<Process>>) -
     context.lr = thread_trampoline as unsafe extern "C" fn() as usize as u64;
     context.fp = 0;
     context.sp = stack.top() as u64;
-    Box::new(Thread {
+    Ok(Box::new(Thread {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name,
         state: State::Ready,
         context,
         stack: Some(stack),
         process,
-    })
+    }))
 }
 
 /// A new thread's first Rust code, called by thread_trampoline (switch.S).
