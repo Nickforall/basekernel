@@ -376,6 +376,16 @@ boot m7-page-oom virt -append test=page_oom
 expect m7-page-oom 0 \
     'test=page_oom: mapping and memory growth failed cleanly with no frames for page tables'
 
+# The thread limit: with the kernel holding all but a few thread slots,
+# `storm.wasm` spawns until SYS_SPAWN returns ENOMEM rather than EL1
+# running out of heap. Storm exits without waiting, and the records of its
+# orphaned children must be reaped.
+boot m7-proc-exhaust virt -append test=proc_exhaust
+expect m7-proc-exhaust 0 \
+    'child\.wasm: running' \
+    'storm\.wasm: spawned [0-9]+ hogs, then ENOMEM at the thread limit' \
+    'test=proc_exhaust: spawns past 64 threads got ENOMEM, orphans reaped, all memory back'
+
 # Interactive WASM shell: typing `ping` returns `pong`, and `exit` ends cleanly.
 boot_typing m7-wasm-shell virt 'ping\rexit\r' -append test=shell
 expect m7-wasm-shell 0 \

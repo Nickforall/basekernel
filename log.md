@@ -1,5 +1,46 @@
 # basekernel log
 
+## 2026-12-10 — ELL-105: a thread limit, and orphans' records are reaped
+
+**The bug.** Every EL0 process has a kernel thread with a 16 KiB stack on
+the 4 MiB kernel heap, and nothing limited how many could exist. A process
+tree that keeps spawning (a process with EXEC on a `.wasm` file can pass
+that right on to its children) filled the heap. The next allocation anywhere in the kernel then
+aborted EL1 through `handle_alloc_error`.
+
+**The fix.**
+
+- `sched::MAX_THREADS` = 64 thread records (1 MiB of stacks). A counter is
+  raised when a record is made and lowered in `Thread`'s `Drop`. User
+  threads take a place with one atomic check-and-increment, so two spawns
+  cannot both get the last one. Kernel threads count but are never refused.
+- `Stack::new`, `new_thread` and `spawn_user` return an error instead of
+  aborting. `spawn_wasm` removes the process record it made, so `SYS_SPAWN`
+  returns `ENOMEM` and leaves nothing behind.
+- Records of children that nobody waited for are reaped. `process::wait` was
+  the only thing that removed a record, so a parent exiting without waiting
+  leaked one per child for good. Now `Process`'s `Drop` orphans each child
+  whose wait handle it still held: the record goes at once if the child has
+  exited, or in `record_exit` when it does. Since ELL-103 a wait handle has
+  exactly one holder, so nothing else could have waited for it.
+
+**Why not the PR's process limit.** The PR also capped `PROCESSES.len()` at
+48. That list held the unreaped records of orphans, so after 48 of them every
+later spawn failed for good. With orphans reaped, the
+records are bounded by the threads that hold wait handles (15 handles each),
+and the thread limit is enough.
+
+**Test.** `test=proc_exhaust` (check `m7-proc-exhaust`, apps `storm.wasm` and
+`hog.wasm`). With IRQs masked, the kernel spawns storm and then sleeping hogs
+until four thread slots are left. Storm spawns a quick `child.wasm` it never
+waits for, then hogs until `SYS_SPAWN` refuses, which must be `ENOMEM`. It
+then exits without waiting. Once every thread is gone, records, threads and
+frames must be back to where they started, and at the limit the heap must
+still be at least half free. Without the limit, storm runs into `EMFILE` and
+exits 2. Without the reaping, 5 records leak per run. The test takes about
+2 s: hogs sleep 150 ticks so they are still alive when storm reaches the
+limit.
+
 ## 2026-12-10 - Process wait handles are not delegable
 
 **The bug.** `SYS_SPAWN` copied any listed parent capability into the child,

@@ -78,6 +78,14 @@ static FILES: &[Entry] = &[
         data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/delegator.wasm")),
     }),
     Entry::File(FileEntry {
+        name: "hog.wasm",
+        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/hog.wasm")),
+    }),
+    Entry::File(FileEntry {
+        name: "storm.wasm",
+        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/storm.wasm")),
+    }),
+    Entry::File(FileEntry {
         name: "bad.wasm",
         // Deliberately truncated/corrupt WASM binary to verify EL0 rejects
         // malformed modules cleanly without touching EL1.
