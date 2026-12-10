@@ -73,6 +73,32 @@ pub extern "C" fn _start() -> i32 {
                 }
                 print("\n");
             }
+            "ls" => {
+                for entry in fs::read_dir("/").unwrap() {
+                    if let Ok(entry) = entry {
+                        print(entry.file_name());
+                        if entry.file_type().is_dir() {
+                            print("/");
+                        }
+                        print("\n");
+                    }
+                }
+            }
+            "run" => {
+                if cmd.args.is_empty() {
+                    print("run: no arguments\n");
+                    continue;
+                }
+
+                let file_name = cmd.args[0] else {
+                    continue;
+                };
+
+                match fs::File::open_exec(file_name) {
+                    Ok(_) => print("\n"),
+                    Err(_) => print("run: not executable\n"),
+                }
+            }
             "exit" => {
                 print("bye\n");
                 return 0;
