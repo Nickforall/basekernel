@@ -10,7 +10,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
     File(FileEntry),
-    #[expect(dead_code, reason = "no subdirectories in the tree yet")]
     Directory(DirectoryEntry),
 }
 

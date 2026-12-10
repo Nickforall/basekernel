@@ -20,8 +20,14 @@ pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
 pub const EBADF: i32 = -9;
 pub const ECHILD: i32 = -10;
+pub const ENOMEM: i32 = -12;
+pub const EFAULT: i32 = -14;
 pub const EINVAL: i32 = -22;
 pub const EMFILE: i32 = -24;
+pub const ENOSYS: i32 = -38;
+
+/// Maximum bytes accepted by a single `read` or `write` syscall.
+pub const MAX_IO_LEN: usize = 4096;
 
 /// `readdir` writes this many header bytes before the name: `kind: u32`
 /// (`DIRENT_FILE` or `DIRENT_DIR`), then `size: u32` (bytes for a file,
@@ -85,6 +91,883 @@ pub fn print_u64(mut n: u64) {
     // SAFETY: `buf[i..]` is valid UTF-8 ASCII digits in linear memory.
     let s = unsafe { core::str::from_utf8_unchecked(&buf[i..]) };
     print(s);
+}
+
+// --- Rust-style `io` and capability-based `fs` APIs --------------------------
+
+pub mod io {
+    use super::{EBADF, EFAULT, EINVAL, EMFILE, ENOENT, ENOMEM, ENOSYS, EPERM, String, Vec};
+    use core::fmt;
+
+    pub type Result<T> = core::result::Result<T, Error>;
+
+    /// Broad categories of I/O and filesystem errors, modeled after `std::io::ErrorKind`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ErrorKind {
+        NotFound,
+        PermissionDenied,
+        BadDescriptor,
+        OutOfMemory,
+        InvalidAddress,
+        InvalidInput,
+        InvalidData,
+        TooManyOpenFiles,
+        NotADirectory,
+        IsADirectory,
+        UnexpectedEof,
+        Unsupported,
+        Other,
+    }
+
+    /// Error returned by SDK I/O and filesystem operations.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Error {
+        kind: ErrorKind,
+        os_error: Option<i32>,
+    }
+
+    impl Error {
+        pub const fn new(kind: ErrorKind) -> Self {
+            Self {
+                kind,
+                os_error: None,
+            }
+        }
+
+        pub const fn from_raw_os_error(code: i32) -> Self {
+            let kind = match code {
+                EPERM => ErrorKind::PermissionDenied,
+                ENOENT => ErrorKind::NotFound,
+                EBADF => ErrorKind::BadDescriptor,
+                ENOMEM => ErrorKind::OutOfMemory,
+                EFAULT => ErrorKind::InvalidAddress,
+                EINVAL => ErrorKind::InvalidInput,
+                EMFILE => ErrorKind::TooManyOpenFiles,
+                ENOSYS => ErrorKind::Unsupported,
+                _ => ErrorKind::Other,
+            };
+            Self {
+                kind,
+                os_error: Some(code),
+            }
+        }
+
+        pub const fn kind(&self) -> ErrorKind {
+            self.kind
+        }
+
+        pub const fn raw_os_error(&self) -> Option<i32> {
+            self.os_error
+        }
+
+        pub const fn as_str(&self) -> &'static str {
+            match self.kind {
+                ErrorKind::NotFound => "entity not found",
+                ErrorKind::PermissionDenied => "permission denied",
+                ErrorKind::BadDescriptor => "bad capability handle",
+                ErrorKind::OutOfMemory => "out of memory",
+                ErrorKind::InvalidAddress => "invalid address",
+                ErrorKind::InvalidInput => "invalid input",
+                ErrorKind::InvalidData => "invalid data",
+                ErrorKind::TooManyOpenFiles => "too many open handles",
+                ErrorKind::NotADirectory => "not a directory",
+                ErrorKind::IsADirectory => "is a directory",
+                ErrorKind::UnexpectedEof => "failed to fill whole buffer",
+                ErrorKind::Unsupported => "unsupported",
+                ErrorKind::Other => "other error",
+            }
+        }
+    }
+
+    impl fmt::Display for Error {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    impl core::error::Error for Error {}
+
+    /// Possible ways to seek within a stream, matching `std::io::SeekFrom`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SeekFrom {
+        Start(u64),
+        End(i64),
+        Current(i64),
+    }
+
+    /// Trait for reading bytes from a source, matching `std::io::Read`.
+    pub trait Read {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+            let mut total = 0;
+            loop {
+                let cur_len = buf.len();
+                buf.resize(cur_len + 1024, 0);
+                match self.read(&mut buf[cur_len..]) {
+                    Ok(0) => {
+                        buf.truncate(cur_len);
+                        return Ok(total);
+                    }
+                    Ok(n) => {
+                        buf.truncate(cur_len + n);
+                        total += n;
+                    }
+                    Err(e) => {
+                        buf.truncate(cur_len);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+            let mut bytes = Vec::new();
+            let n = self.read_to_end(&mut bytes)?;
+            match core::str::from_utf8(&bytes) {
+                Ok(s) => {
+                    buf.push_str(s);
+                    Ok(n)
+                }
+                Err(_) => Err(Error::new(ErrorKind::InvalidData)),
+            }
+        }
+
+        fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+            while !buf.is_empty() {
+                match self.read(buf) {
+                    Ok(0) => return Err(Error::new(ErrorKind::UnexpectedEof)),
+                    Ok(n) => buf = &mut buf[n..],
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Trait for seeking within a byte stream, matching `std::io::Seek`.
+    pub trait Seek {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
+
+        fn rewind(&mut self) -> Result<()> {
+            self.seek(SeekFrom::Start(0))?;
+            Ok(())
+        }
+
+        fn stream_position(&mut self) -> Result<u64> {
+            self.seek(SeekFrom::Current(0))
+        }
+    }
+}
+
+pub mod fs {
+    use super::io::{self, Error, ErrorKind, Read, Seek, SeekFrom};
+    use super::{
+        CAP_ROOT_DIR, DIRENT_DIR, DIRENT_FILE, DIRENT_HEADER_LEN, EINVAL, ENOENT, EPERM,
+        MAX_IO_LEN, RIGHT_EXEC, RIGHT_READ, RIGHT_WRITE, String, Vec, close, open,
+        read as sys_read, readdir as sys_readdir,
+    };
+
+    /// RAII wrapper for a freshly opened capability slot. Automatically calls
+    /// `close` on drop unless ownership is transferred with `into_raw`.
+    struct OwnedHandle(u32);
+
+    impl OwnedHandle {
+        fn into_raw(self) -> u32 {
+            let h = self.0;
+            core::mem::forget(self);
+            h
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `OwnedHandle` exclusively owns this capability handle.
+            unsafe {
+                let _ = close(self.0);
+            }
+        }
+    }
+
+    fn open_one(dir_handle: u32, name: &str, rights: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: `name` is a valid UTF-8 byte slice inside WASM linear memory.
+        let ret = unsafe { open(dir_handle, name.as_ptr(), name.len(), rights) };
+        if ret < 0 {
+            Err(Error::from_raw_os_error(ret))
+        } else {
+            Ok(OwnedHandle(ret as u32))
+        }
+    }
+
+    /// Walks `path` relative to `base_handle`, opening each component with
+    /// `rights` and closing intermediate directory handles as it descends.
+    /// Returns `Ok(None)` when `path` resolves to `base_handle` itself (e.g.
+    /// `"/"` or `"."`).
+    fn open_path(base_handle: u32, path: &str, rights: u32) -> io::Result<Option<OwnedHandle>> {
+        if path.is_empty() {
+            return Err(Error::new(ErrorKind::NotFound));
+        }
+        let mut current: Option<OwnedHandle> = None;
+        for component in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            let parent = current.as_ref().map_or(base_handle, |h| h.0);
+            let next = open_one(parent, component, rights)?;
+            // Dropping the old `current` immediately frees its capability slot.
+            current = Some(next);
+        }
+        Ok(current)
+    }
+
+    /// Checks whether `handle` refers to a directory capability.
+    ///
+    /// `open(handle, "", 0)` checks the capability slot (`EBADF`) and whether
+    /// it is a `Resource::Directory` (`EPERM` for non-directories), then always
+    /// passes the `rights = 0` subset check and returns `ENOENT` for the empty
+    /// name — distinguishing files from directories regardless of held rights.
+    fn is_dir_handle(handle: u32) -> io::Result<bool> {
+        let dummy = 0u8;
+        // SAFETY: `&raw const dummy` is a valid address in linear memory; length is 0.
+        let ret = unsafe { open(handle, &raw const dummy, 0, 0) };
+        match ret {
+            ENOENT => Ok(true),
+            EPERM => Ok(false),
+            err if err < 0 => Err(Error::from_raw_os_error(err)),
+            // Unreachable for an empty name, but close if a handle were ever returned.
+            h => {
+                // SAFETY: closes the unexpected handle returned by `open`.
+                unsafe {
+                    let _ = close(h as u32);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn parse_dirent(buf: &[u8]) -> io::Result<DirEntry> {
+        if buf.len() < DIRENT_HEADER_LEN {
+            return Err(Error::new(ErrorKind::InvalidData));
+        }
+        let kind = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let name = core::str::from_utf8(&buf[DIRENT_HEADER_LEN..])
+            .map_err(|_| Error::new(ErrorKind::InvalidData))?;
+        Ok(DirEntry {
+            name: String::from(name),
+            metadata: Metadata {
+                file_type: FileType { kind },
+                len: size as u64,
+            },
+        })
+    }
+
+    fn read_dirent(dir_handle: u32, index: u32) -> io::Result<Option<DirEntry>> {
+        // Fast path: 8-byte header + up to 72-byte name on the stack.
+        let mut stack_buf = [0u8; 80];
+        // SAFETY: `stack_buf` is a valid writable slice in linear memory.
+        let ret =
+            unsafe { sys_readdir(dir_handle, index, stack_buf.as_mut_ptr(), stack_buf.len()) };
+        if ret == 0 {
+            return Ok(None);
+        }
+        if ret > 0 {
+            return parse_dirent(&stack_buf[..ret as usize]).map(Some);
+        }
+        if ret != EINVAL {
+            return Err(Error::from_raw_os_error(ret));
+        }
+
+        // Fallback for long entry names: grow a heap buffer up to MAX_IO_LEN.
+        let mut cap = 256;
+        while cap <= MAX_IO_LEN {
+            let mut heap_buf = Vec::new();
+            heap_buf.resize(cap, 0);
+            // SAFETY: `heap_buf` is a valid writable slice in linear memory.
+            let r =
+                unsafe { sys_readdir(dir_handle, index, heap_buf.as_mut_ptr(), heap_buf.len()) };
+            if r == 0 {
+                return Ok(None);
+            }
+            if r > 0 {
+                return parse_dirent(&heap_buf[..r as usize]).map(Some);
+            }
+            if r != EINVAL {
+                return Err(Error::from_raw_os_error(r));
+            }
+            cap *= 2;
+        }
+        Err(Error::from_raw_os_error(EINVAL))
+    }
+
+    // --- FileType, Metadata, DirEntry ----------------------------------------
+
+    /// The type of a filesystem entry (file or directory), matching `std::fs::FileType`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FileType {
+        kind: u32,
+    }
+
+    impl FileType {
+        pub const fn is_file(&self) -> bool {
+            self.kind == DIRENT_FILE
+        }
+
+        pub const fn is_dir(&self) -> bool {
+            self.kind == DIRENT_DIR
+        }
+    }
+
+    /// Metadata about a file or directory, matching `std::fs::Metadata`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Metadata {
+        file_type: FileType,
+        len: u64,
+    }
+
+    impl Metadata {
+        pub const fn file_type(&self) -> FileType {
+            self.file_type
+        }
+
+        pub const fn is_file(&self) -> bool {
+            self.file_type.is_file()
+        }
+
+        pub const fn is_dir(&self) -> bool {
+            self.file_type.is_dir()
+        }
+
+        /// Size in bytes for a file, or number of direct entries for a directory.
+        pub const fn len(&self) -> u64 {
+            self.len
+        }
+
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    /// One entry returned by iterating a `ReadDir`, matching `std::fs::DirEntry`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DirEntry {
+        name: String,
+        metadata: Metadata,
+    }
+
+    impl DirEntry {
+        pub fn file_name(&self) -> &str {
+            &self.name
+        }
+
+        pub const fn file_type(&self) -> FileType {
+            self.metadata.file_type
+        }
+
+        pub const fn metadata(&self) -> Metadata {
+            self.metadata
+        }
+    }
+
+    // --- OpenOptions ---------------------------------------------------------
+
+    /// Builder for opening a `File` with explicit capability rights, matching
+    /// `std::fs::OpenOptions`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct OpenOptions {
+        rights: u32,
+    }
+
+    impl OpenOptions {
+        pub const fn new() -> Self {
+            Self { rights: 0 }
+        }
+
+        pub fn read(&mut self, enable: bool) -> &mut Self {
+            if enable {
+                self.rights |= RIGHT_READ;
+            } else {
+                self.rights &= !RIGHT_READ;
+            }
+            self
+        }
+
+        pub fn write(&mut self, enable: bool) -> &mut Self {
+            if enable {
+                self.rights |= RIGHT_WRITE;
+            } else {
+                self.rights &= !RIGHT_WRITE;
+            }
+            self
+        }
+
+        pub fn exec(&mut self, enable: bool) -> &mut Self {
+            if enable {
+                self.rights |= RIGHT_EXEC;
+            } else {
+                self.rights &= !RIGHT_EXEC;
+            }
+            self
+        }
+
+        /// Sets the raw capability rights mask (`RIGHT_READ`, `RIGHT_EXEC`, etc.).
+        pub fn rights(&mut self, rights: u32) -> &mut Self {
+            self.rights = rights;
+            self
+        }
+
+        pub fn open(&self, path: &str) -> io::Result<File> {
+            Dir::root().open_with(path, self)
+        }
+    }
+
+    // --- File ----------------------------------------------------------------
+
+    /// An open file capability with a byte cursor, matching `std::fs::File`.
+    /// Closes its capability handle automatically on drop when owned.
+    pub struct File {
+        handle: u32,
+        offset: u32,
+        owned: bool,
+    }
+
+    impl File {
+        /// Opens a file relative to `CAP_ROOT_DIR` with `RIGHT_READ`.
+        pub fn open(path: &str) -> io::Result<Self> {
+            Dir::root().open_file(path)
+        }
+
+        /// Opens a file relative to `CAP_ROOT_DIR` with `RIGHT_EXEC` (for `spawn`).
+        pub fn open_exec(path: &str) -> io::Result<Self> {
+            Dir::root().open_exec(path)
+        }
+
+        /// Returns a fresh `OpenOptions` builder, matching `std::fs::File::options`.
+        pub const fn options() -> OpenOptions {
+            OpenOptions::new()
+        }
+
+        /// Wraps a raw capability handle, closing it when this `File` is dropped.
+        pub const fn from_raw_handle(handle: u32) -> Self {
+            Self {
+                handle,
+                offset: 0,
+                owned: true,
+            }
+        }
+
+        /// Wraps an existing capability handle without closing it on drop.
+        pub const fn borrow_raw_handle(handle: u32) -> Self {
+            Self {
+                handle,
+                offset: 0,
+                owned: false,
+            }
+        }
+
+        pub const fn as_raw_handle(&self) -> u32 {
+            self.handle
+        }
+
+        /// Consumes this `File` and returns its raw capability handle without closing it.
+        pub fn into_raw_handle(mut self) -> u32 {
+            self.owned = false;
+            self.handle
+        }
+
+        /// Reads bytes starting at `offset` without moving this file's cursor.
+        pub fn read_at(&self, offset: u32, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let len = buf.len().min(MAX_IO_LEN);
+            // SAFETY: `buf[..len]` is a valid writable slice inside WASM linear memory.
+            let ret = unsafe { sys_read(self.handle, offset, buf.as_mut_ptr(), len) };
+            if ret < 0 {
+                Err(Error::from_raw_os_error(ret))
+            } else {
+                Ok(ret as usize)
+            }
+        }
+    }
+
+    impl Read for File {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.read_at(self.offset, buf)?;
+            self.offset = self.offset.saturating_add(n as u32);
+            Ok(n)
+        }
+    }
+
+    impl Seek for File {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let next = match pos {
+                SeekFrom::Start(n) => i64::try_from(n).ok(),
+                SeekFrom::Current(delta) => (self.offset as i64).checked_add(delta),
+                SeekFrom::End(_) => return Err(Error::new(ErrorKind::Unsupported)),
+            };
+            match next.and_then(|n| u32::try_from(n).ok()) {
+                Some(off) => {
+                    self.offset = off;
+                    Ok(off as u64)
+                }
+                None => Err(Error::new(ErrorKind::InvalidInput)),
+            }
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            if self.owned {
+                // SAFETY: `self` owns this capability handle exclusively.
+                unsafe {
+                    let _ = close(self.handle);
+                }
+            }
+        }
+    }
+
+    // --- Dir (capability-scoped directory handle) ----------------------------
+
+    /// A directory capability handle. Operations on a `Dir` can only reach
+    /// entries inside its subtree. Closes its capability handle on drop when owned.
+    pub struct Dir {
+        handle: u32,
+        owned: bool,
+    }
+
+    impl Dir {
+        /// Returns a non-owning handle to the process's `CAP_ROOT_DIR` slot.
+        pub const fn root() -> Self {
+            Self {
+                handle: CAP_ROOT_DIR,
+                owned: false,
+            }
+        }
+
+        /// Opens a directory relative to `CAP_ROOT_DIR` with `RIGHT_READ`.
+        pub fn open(path: &str) -> io::Result<Self> {
+            Self::root().open_dir(path)
+        }
+
+        /// Opens a directory relative to `CAP_ROOT_DIR` with explicit `rights`.
+        pub fn open_with_rights(path: &str, rights: u32) -> io::Result<Self> {
+            Self::root().open_dir_with_rights(path, rights)
+        }
+
+        /// Wraps a raw capability handle, closing it when this `Dir` is dropped.
+        pub const fn from_raw_handle(handle: u32) -> Self {
+            Self {
+                handle,
+                owned: true,
+            }
+        }
+
+        /// Wraps an existing capability handle without closing it on drop.
+        pub const fn borrow_raw_handle(handle: u32) -> Self {
+            Self {
+                handle,
+                owned: false,
+            }
+        }
+
+        pub const fn as_raw_handle(&self) -> u32 {
+            self.handle
+        }
+
+        /// Consumes this `Dir` and returns its raw capability handle without closing it.
+        pub fn into_raw_handle(mut self) -> u32 {
+            self.owned = false;
+            self.handle
+        }
+
+        /// Opens a file inside this directory subtree with `RIGHT_READ`.
+        pub fn open_file(&self, path: &str) -> io::Result<File> {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            self.open_with(path, &opts)
+        }
+
+        /// Opens a file inside this directory subtree with `RIGHT_EXEC`.
+        pub fn open_exec(&self, path: &str) -> io::Result<File> {
+            let mut opts = OpenOptions::new();
+            opts.exec(true);
+            self.open_with(path, &opts)
+        }
+
+        /// Opens a file inside this directory subtree using `options`.
+        pub fn open_with(&self, path: &str, options: &OpenOptions) -> io::Result<File> {
+            if options.rights == 0 {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            let Some(handle) = open_path(self.handle, path, options.rights)? else {
+                return if is_dir_handle(self.handle)? {
+                    Err(Error::new(ErrorKind::IsADirectory))
+                } else {
+                    Err(Error::new(ErrorKind::NotADirectory))
+                };
+            };
+            if is_dir_handle(handle.0)? {
+                return Err(Error::new(ErrorKind::IsADirectory));
+            }
+            if path.ends_with('/') {
+                return Err(Error::new(ErrorKind::NotADirectory));
+            }
+            Ok(File::from_raw_handle(handle.into_raw()))
+        }
+
+        /// Opens a subdirectory inside this directory subtree with `RIGHT_READ`.
+        pub fn open_dir(&self, path: &str) -> io::Result<Self> {
+            self.open_dir_with_rights(path, RIGHT_READ)
+        }
+
+        /// Opens a subdirectory inside this directory subtree with `rights`.
+        pub fn open_dir_with_rights(&self, path: &str, rights: u32) -> io::Result<Self> {
+            match open_path(self.handle, path, rights)? {
+                Some(handle) => {
+                    if !is_dir_handle(handle.0)? {
+                        return Err(Error::new(ErrorKind::NotADirectory));
+                    }
+                    Ok(Self::from_raw_handle(handle.into_raw()))
+                }
+                None => {
+                    if self.owned {
+                        // Without a handle-duplicating syscall, cloning an owned
+                        // handle would alias ownership on drop.
+                        return Err(Error::new(ErrorKind::Unsupported));
+                    }
+                    if !is_dir_handle(self.handle)? {
+                        return Err(Error::new(ErrorKind::NotADirectory));
+                    }
+                    // Verify `self.handle` actually holds `rights`.
+                    let dummy = 0u8;
+                    // SAFETY: `&raw const dummy` is valid in linear memory; length is 0.
+                    let ret = unsafe { open(self.handle, &raw const dummy, 0, rights) };
+                    if ret != ENOENT {
+                        return Err(Error::from_raw_os_error(ret));
+                    }
+                    Ok(Self::borrow_raw_handle(self.handle))
+                }
+            }
+        }
+
+        /// Reads the entire contents of a file into a byte vector.
+        pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+            let mut file = self.open_file(path)?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+
+        /// Reads the entire contents of a file into a UTF-8 `String`.
+        pub fn read_to_string(&self, path: &str) -> io::Result<String> {
+            let mut file = self.open_file(path)?;
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        }
+
+        /// Returns an iterator over the direct entries of this directory.
+        pub fn entries(&self) -> io::Result<ReadDir<'_>> {
+            ReadDir::new(DirHandle::Borrowed(self))
+        }
+
+        /// Returns an iterator over the entries of the directory at `path`
+        /// relative to `self`.
+        pub fn read_dir(&self, path: &str) -> io::Result<ReadDir<'_>> {
+            match open_path(self.handle, path, RIGHT_READ)? {
+                Some(handle) => {
+                    if !is_dir_handle(handle.0)? {
+                        return Err(Error::new(ErrorKind::NotADirectory));
+                    }
+                    ReadDir::new(DirHandle::Owned(Self::from_raw_handle(handle.into_raw())))
+                }
+                None => ReadDir::new(DirHandle::Borrowed(self)),
+            }
+        }
+
+        /// Queries metadata for `path` relative to `self`.
+        pub fn metadata(&self, path: &str) -> io::Result<Metadata> {
+            if path.is_empty() {
+                return Err(Error::new(ErrorKind::NotFound));
+            }
+            let components: Vec<&str> = path
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            let Some((&last, parents)) = components.split_last() else {
+                let mut count = 0u64;
+                for entry in self.entries()? {
+                    let _ = entry?;
+                    count += 1;
+                }
+                return Ok(Metadata {
+                    file_type: FileType { kind: DIRENT_DIR },
+                    len: count,
+                });
+            };
+
+            let mut current: Option<OwnedHandle> = None;
+            for &comp in parents {
+                let parent = current.as_ref().map_or(self.handle, |h| h.0);
+                current = Some(open_one(parent, comp, RIGHT_READ)?);
+            }
+            let parent_handle = current.as_ref().map_or(self.handle, |h| h.0);
+
+            let mut index = 0u32;
+            while let Some(entry) = read_dirent(parent_handle, index)? {
+                if entry.file_name() == last {
+                    if path.ends_with('/') && !entry.file_type().is_dir() {
+                        return Err(Error::new(ErrorKind::NotADirectory));
+                    }
+                    return Ok(entry.metadata());
+                }
+                index += 1;
+            }
+            Err(Error::new(ErrorKind::NotFound))
+        }
+
+        /// Returns `Ok(true)` if `path` exists inside this directory subtree,
+        /// `Ok(false)` if not found, or an error for other failures (e.g. `EBADF`).
+        pub fn exists(&self, path: &str) -> io::Result<bool> {
+            match open_path(self.handle, path, 0) {
+                Ok(Some(handle)) => {
+                    if path.ends_with('/') {
+                        is_dir_handle(handle.0)
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ok(None) => {
+                    if is_dir_handle(self.handle)? {
+                        Ok(true)
+                    } else {
+                        Err(Error::new(ErrorKind::NotADirectory))
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            if self.owned {
+                // SAFETY: `self` owns this capability handle exclusively.
+                unsafe {
+                    let _ = close(self.handle);
+                }
+            }
+        }
+    }
+
+    // --- ReadDir iterator ----------------------------------------------------
+
+    enum DirHandle<'a> {
+        Owned(Dir),
+        Borrowed(&'a Dir),
+        Static(u32),
+    }
+
+    impl DirHandle<'_> {
+        fn raw(&self) -> u32 {
+            match self {
+                DirHandle::Owned(d) => d.handle,
+                DirHandle::Borrowed(d) => d.handle,
+                DirHandle::Static(h) => *h,
+            }
+        }
+    }
+
+    /// Iterator over the entries in a directory, matching `std::fs::ReadDir`.
+    pub struct ReadDir<'a> {
+        dir: DirHandle<'a>,
+        first: Option<DirEntry>,
+        next_index: u32,
+        done: bool,
+    }
+
+    impl<'a> ReadDir<'a> {
+        fn new(dir: DirHandle<'a>) -> io::Result<Self> {
+            // Eagerly read entry 0 so invalid/non-directory handles fail in
+            // `read_dir()` itself rather than lazily on the first `.next()`.
+            match read_dirent(dir.raw(), 0) {
+                Ok(Some(first)) => Ok(Self {
+                    dir,
+                    first: Some(first),
+                    next_index: 1,
+                    done: false,
+                }),
+                Ok(None) => Ok(Self {
+                    dir,
+                    first: None,
+                    next_index: 0,
+                    done: true,
+                }),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    impl Iterator for ReadDir<'_> {
+        type Item = io::Result<DirEntry>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if let Some(entry) = self.first.take() {
+                return Some(Ok(entry));
+            }
+            if self.done {
+                return None;
+            }
+            match read_dirent(self.dir.raw(), self.next_index) {
+                Ok(Some(entry)) => {
+                    self.next_index += 1;
+                    Some(Ok(entry))
+                }
+                Ok(None) => {
+                    self.done = true;
+                    None
+                }
+                Err(e) => {
+                    self.done = true;
+                    Some(Err(e))
+                }
+            }
+        }
+    }
+
+    // --- Top-level `std::fs`-compatible convenience functions ----------------
+
+    /// Reads the entire contents of a file into a bytes vector (`std::fs::read`).
+    pub fn read(path: &str) -> io::Result<Vec<u8>> {
+        Dir::root().read(path)
+    }
+
+    /// Reads the entire contents of a file into a string (`std::fs::read_to_string`).
+    pub fn read_to_string(path: &str) -> io::Result<String> {
+        Dir::root().read_to_string(path)
+    }
+
+    /// Returns an iterator over the entries within a directory (`std::fs::read_dir`).
+    pub fn read_dir(path: &str) -> io::Result<ReadDir<'static>> {
+        match open_path(CAP_ROOT_DIR, path, RIGHT_READ)? {
+            Some(handle) => {
+                if !is_dir_handle(handle.0)? {
+                    return Err(Error::new(ErrorKind::NotADirectory));
+                }
+                ReadDir::new(DirHandle::Owned(Dir::from_raw_handle(handle.into_raw())))
+            }
+            None => ReadDir::new(DirHandle::Static(CAP_ROOT_DIR)),
+        }
+    }
+
+    /// Queries metadata about the file or directory at `path` (`std::fs::metadata`).
+    pub fn metadata(path: &str) -> io::Result<Metadata> {
+        Dir::root().metadata(path)
+    }
+
+    /// Checks whether `path` exists relative to `CAP_ROOT_DIR` (`std::fs::exists`).
+    pub fn exists(path: &str) -> io::Result<bool> {
+        Dir::root().exists(path)
+    }
 }
 
 #[panic_handler]

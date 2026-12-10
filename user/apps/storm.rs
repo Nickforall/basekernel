@@ -6,8 +6,6 @@ include!("sdk.rs");
 const CAP_HOG_WASM: u32 = 2;
 const CAP_CHILD_WASM: u32 = 3;
 
-const ENOMEM: i32 = -12;
-
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> i32 {
     // 1. A child that exits at once and is never waited for. Its record

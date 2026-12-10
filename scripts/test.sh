@@ -386,6 +386,15 @@ expect m7-proc-exhaust 0 \
     'storm\.wasm: spawned [0-9]+ hogs, then ENOMEM at the thread limit' \
     'test=proc_exhaust: spawns past 64 threads got ENOMEM, orphans reaped, all memory back'
 
+# Rust-style SDK `fs`/`io` APIs: directory listing, nested paths, chunked reads
+# > 4 KiB, Seek, metadata/exists, RAII handle closing, exec-only dirs, and EBADF.
+boot m7-wasm-fs virt -append test=wasm_fs
+expect m7-wasm-fs 0 \
+    'fs_test\.wasm: all checks ok' \
+    'fs_test\.wasm: no-root EBADF checks ok' \
+    'hello from wasm \(pid [0-9]+\)' \
+    'test=wasm_fs: SDK fs/io APIs, traversal, handle closing, and caps verified'
+
 # Interactive WASM shell: typing `ping` returns `pong`, and `exit` ends cleanly.
 boot_typing m7-wasm-shell virt 'ping\rexit\r' -append test=shell
 expect m7-wasm-shell 0 \

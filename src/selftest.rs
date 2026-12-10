@@ -59,6 +59,7 @@ pub fn run_requested() -> bool {
             "wasm_trap" => wasm_trap(),
             "page_oom" => page_table_out_of_frames(),
             "proc_exhaust" => proc_exhaust(),
+            "wasm_fs" => wasm_fs(),
             "shell" => wasm_shell(),
             _ => panic!("unknown test: {name}"),
         }
@@ -1090,6 +1091,117 @@ fn proc_exhaust() {
         "test=proc_exhaust: spawns past {} threads got ENOMEM, orphans reaped, all memory back",
         sched::MAX_THREADS
     );
+}
+
+/// Exercises the SDK's Rust-style `io` and `fs` APIs (`read_dir`, `read`,
+/// `read_to_string`, `File`, `Dir`, `OpenOptions`, `metadata`, `exists`,
+/// `Seek`, RAII handle closing, subtree confinement, exec-only directory
+/// capabilities, and missing root-dir `EBADF` handling) on a nested directory
+/// tree, verifying zero frame/heap leaks afterwards.
+fn wasm_fs() {
+    use crate::fs::{DirectoryEntry, Entry, FileEntry};
+    use crate::process::CAP_ROOT_DIR;
+
+    const BIG_LEN: usize = 5000;
+    const fn make_big() -> [u8; BIG_LEN] {
+        let mut buf = [0u8; BIG_LEN];
+        let mut i = 0;
+        while i < BIG_LEN {
+            buf[i] = ((i * 31 + 7) & 0xff) as u8;
+            i += 1;
+        }
+        buf
+    }
+
+    static BIG_DATA: [u8; BIG_LEN] = make_big();
+    static NESTED_ENTRIES: &[Entry] = &[Entry::File(FileEntry {
+        name: "note.txt",
+        data: b"deep-ok",
+    })];
+    static SUB_ENTRIES: &[Entry] = &[Entry::Directory(DirectoryEntry {
+        name: "nested",
+        entries: NESTED_ENTRIES,
+    })];
+    static TEST_ENTRIES: &[Entry] = &[
+        Entry::File(FileEntry {
+            name: "readme.txt",
+            data: b"hello from fs_test\n",
+        }),
+        Entry::File(FileEntry {
+            name: "binary.bin",
+            data: &[0xff, 0xfe, 0x00, 0x01],
+        }),
+        Entry::File(FileEntry {
+            name: "big.dat",
+            data: &BIG_DATA,
+        }),
+        Entry::Directory(DirectoryEntry {
+            name: "empty",
+            entries: &[],
+        }),
+        Entry::Directory(DirectoryEntry {
+            name: "sub",
+            entries: SUB_ENTRIES,
+        }),
+        Entry::File(FileEntry {
+            name: "hello.wasm",
+            data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/hello.wasm")),
+        }),
+    ];
+    static TEST_ROOT: DirectoryEntry = DirectoryEntry {
+        name: "/",
+        entries: TEST_ENTRIES,
+    };
+    static FS_TEST_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apps/fs_test.wasm"));
+
+    // Warm up shared `wasmrt` frames and process table Vec capacity.
+    let warm = process::spawn_wasm(
+        "fs_test.wasm",
+        FS_TEST_WASM,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup fs_test.wasm");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+    let heap_before = heap::stats();
+
+    // Run 1: nested directory tree on CAP_ROOT_DIR (READ|EXEC) + exec-only dir on slot 3.
+    let mut caps = CapabilityTable::with_console_write();
+    caps.insert_at(
+        CAP_ROOT_DIR,
+        Capability {
+            resource: Resource::Directory(&TEST_ROOT),
+            rights: Rights::READ.union(Rights::EXEC),
+        },
+    );
+    caps.insert_at(
+        3,
+        Capability {
+            resource: Resource::Directory(&TEST_ROOT),
+            rights: Rights::EXEC,
+        },
+    );
+    let p_full =
+        process::spawn_wasm("fs_test.wasm", FS_TEST_WASM, caps).expect("spawn fs_test full");
+    assert_eq!(process::wait(p_full), ExitStatus::Exited(0));
+
+    // Run 2: without CAP_ROOT_DIR, every top-level fs call must return BadDescriptor.
+    let p_noroot = process::spawn_wasm(
+        "fs_test.wasm",
+        FS_TEST_WASM,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn fs_test no-root");
+    assert_eq!(process::wait(p_noroot), ExitStatus::Exited(0));
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after wasm_fs"
+    );
+    assert_eq!(heap::stats(), heap_before, "heap leaked after wasm_fs");
+    println!("test=wasm_fs: SDK fs/io APIs, traversal, handle closing, and caps verified");
 }
 
 /// Boots the interactive `sh.wasm` shell with console read+write capability
