@@ -196,8 +196,9 @@ impl Tables {
         Ok(())
     }
 
-    /// Maps one page, making the level 0 to 2 tables it needs. Returns
-    /// "out of physical frames" if there is no frame left for a new table.
+    /// Maps one page, making the level 0 to 2 tables it needs. Returns an
+    /// error if there is no frame left for a new table; tables made before
+    /// that stay in the tree and are freed with it.
     pub fn map_page(
         &mut self,
         va: usize,
@@ -239,9 +240,11 @@ impl Tables {
         }
         Ok(())
     }
-    /// Clears the level 3 descriptor mapping `va`, so the page it pointed at is
-    /// no longer reachable. The caller still owns that frame and must free it,
-    /// and must flush the ASID's TLB entries before the address is reused.
+
+    /// Clears the level 3 descriptor mapping `va`. The caller still owns the
+    /// frame it pointed at. The TLB may still hold the old translation, so
+    /// the caller must invalidate the tree's ASID (`flush_asid`) before that
+    /// frame is freed or the address mapped again.
     /// Panics if `va` is not mapped: only a page this tree mapped is unmapped.
     pub fn unmap_page(&mut self, va: usize) {
         let mut table = self.root;

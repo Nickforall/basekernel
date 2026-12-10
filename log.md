@@ -14,6 +14,15 @@ report `ENOMEM` instead, and the process and its siblings keep running.
   (one level 3 table per 2 MiB, plus headroom), and if a mapping still fails
   it unmaps and frees every frame the call mapped and returns `Err`, leaving
   `wasm_mem_pages` unchanged. `Tables::unmap_page` is new for that rollback.
+  With the reserve and FRAMES held throughout, the rollback cannot run today,
+  so no test reaches it.
+- The rollback invalidates the ASID between unmapping and freeing: the
+  process is usually the running one, so the TLB may already hold the new
+  pages, and a freed frame must not stay reachable through a stale entry.
+  `invalidate_asid` (mmu.S) now starts with `dsb nshst`, so the cleared
+  descriptors reach the table walker before the TLBI. Otherwise a walk
+  between the store and the TLBI could cache the old entry again. QEMU
+  catches neither omission.
 - `shared_wasmrt_frames` returns a `Result` and gives back a partial segment,
   so a spawn under memory pressure can retry instead of dying.
 - Boot-time callers (`mm::init`, `selftest`) `.expect`: there is no process to

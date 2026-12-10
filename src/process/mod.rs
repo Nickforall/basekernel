@@ -467,8 +467,9 @@ impl AddressSpace {
         // Page tables for the new range come from the same allocator, so leave
         // room for them as well: one level 3 table covers 2 MiB, and any new
         // level 0 to 2 tables are at most one per level per 2 MiB region.
-        // Even when this estimate is short, a mapping that fails below is
-        // rolled back rather than panicking.
+        // The estimate is generous and FRAMES stays locked, so the rollback
+        // below should never run; it is there so that a mapping failure can
+        // never panic EL1 or leave pages mapped past `wasm_mem_pages`.
         let bytes = delta_wasm_pages.checked_mul(WASM_PAGE_SIZE).ok_or(())?;
         let tables = bytes
             .div_ceil(2 << 20)
@@ -504,6 +505,9 @@ impl AddressSpace {
             for i in 0..mapped {
                 self.tables_mut().unmap_page(base_va + i * PAGE_SIZE);
             }
+            // This may be the running process, so the TLB can already hold
+            // the new pages. Invalidate before their frames go back.
+            paging::flush_asid(self.asid);
             for _ in 0..mapped {
                 if let Some(pa) = self.owned_frames.pop() {
                     // SAFETY: this frame was allocated for the page just
