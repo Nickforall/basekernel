@@ -880,14 +880,26 @@ pub fn kill_current(esr: u64, far: u64) -> ! {
 
 /// Waits for process `pid` to exit (or be killed), ensures its thread and
 /// address space have been reclaimed, and returns its `ExitStatus`.
-pub fn wait(pid: Pid) -> ExitStatus {
+///
+/// A `pid` with no live process record — one already reaped, or a pid nobody
+/// ever had — is an error, not a kernel invariant violation: `SYS_WAIT` takes
+/// its pid from a user-visible handle, so a stale one must come back as
+/// `-ECHILD` instead of panicking EL1. Only one process can hold the wait
+/// handle for a pid (`SYS_SPAWN` refuses to delegate `Resource::Process` and
+/// `SYS_WAIT` consumes the handle), which is what keeps the record alive until
+/// its waiter arrives; the checks below are the last line of defence.
+pub fn try_wait(pid: Pid) -> Result<ExitStatus, &'static str> {
+    if sched::current_pid() == Some(pid) {
+        return Err("a process cannot wait on itself");
+    }
     let thread_id = {
         let procs = PROCESSES.lock();
         procs
             .iter()
             .find(|r| r.pid == pid)
-            .and_then(|r| r.thread_id)
-            .expect("wait on unknown pid")
+            .ok_or("wait on unknown pid")?
+            .thread_id
+            .ok_or("process has no thread yet")?
     };
     sched::join(thread_id);
 
@@ -895,7 +907,15 @@ pub fn wait(pid: Pid) -> ExitStatus {
     let idx = procs
         .iter()
         .position(|r| r.pid == pid)
-        .expect("process record vanished");
+        .ok_or("process record vanished")?;
     let rec = procs.swap_remove(idx);
-    rec.status.expect("joined process has no exit status")
+    rec.status.ok_or("joined process has no exit status")
+}
+
+/// `try_wait` for a pid the kernel spawned itself, where a missing record can
+/// only be a kernel bug. EL0 reaches `try_wait` through `SYS_WAIT`, which turns
+/// its error into `ECHILD`; never use this wrapper for a pid that came from an
+/// untrusted handle.
+pub fn wait(pid: Pid) -> ExitStatus {
+    try_wait(pid).expect("wait on a pid with no live process record")
 }

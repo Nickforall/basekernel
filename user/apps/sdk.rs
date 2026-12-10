@@ -19,6 +19,7 @@ pub const RIGHT_WAIT: u32 = 1 << 3;
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
 pub const EBADF: i32 = -9;
+pub const ECHILD: i32 = -10;
 pub const EINVAL: i32 = -22;
 pub const EMFILE: i32 = -24;
 
@@ -46,6 +47,10 @@ unsafe extern "C" {
     pub fn sleep(ticks: u32) -> i32;
     pub fn uptime() -> i64;
     pub fn spawn(file_handle: u32, specs: *const CapSpec, cap_count: usize) -> i32;
+    /// Consumes a Process handle with WAIT. `EPERM` for any other handle and
+    /// `ECHILD` if the pid has no live process record left. Process handles
+    /// are never handed to another process, so the only such record is the
+    /// caller's own child.
     pub fn wait(proc_handle: u32) -> i32;
     /// Writes entry `index` of `dir` to `buf` (header, then name) and returns
     /// the record length, 0 past the last entry, or `EINVAL` if `buf` is too small.

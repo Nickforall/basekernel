@@ -13,7 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const APPS: &[&str] = &[
-    "hello", "compute", "reader", "spawner", "child", "oob", "sh",
+    "hello",
+    "compute",
+    "reader",
+    "spawner",
+    "child",
+    "oob",
+    "sh",
+    "delegator",
 ];
 
 fn main() {

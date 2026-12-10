@@ -55,6 +55,7 @@ pub fn run_requested() -> bool {
             "user_caps" => user_caps(),
             "wasm_hello" => wasm_hello(),
             "wasm_caps" => wasm_caps(),
+            "wasm_delegation" => wasm_delegation(),
             "wasm_trap" => wasm_trap(),
             "page_oom" => page_table_out_of_frames(),
             "shell" => wasm_shell(),
@@ -844,6 +845,54 @@ fn wasm_caps() {
     assert_eq!(process::wait(p_spawner), ExitStatus::Exited(0));
 
     println!("test=wasm_caps: capability-scoped file read and spawn delegation enforced");
+}
+
+/// Tests that a child's wait handle stays with the process that spawned it.
+/// `delegator.wasm` spawns `child.wasm`, tries to pass the wait handle to a
+/// second child and must get `EPERM`, then reaps its child once and gets
+/// `EBADF` the second time. Before the fix, the second child could hold the
+/// same handle, and the second `SYS_WAIT` for one pid panicked EL1. Also
+/// checks that the kernel's `try_wait` answers an already reaped pid with an
+/// error, which `SYS_WAIT` turns into `ECHILD`.
+fn wasm_delegation() {
+    let delegator = fs::find("delegator.wasm").expect("delegator.wasm missing");
+    let child = fs::find("child.wasm").expect("child.wasm missing");
+
+    // Warm up shared runtime frames and Vec capacities before measuring.
+    let warm = process::spawn_wasm(
+        child.name,
+        child.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup child.wasm");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let mut delegator_caps = CapabilityTable::with_console_write();
+    delegator_caps.insert_at(
+        2,
+        Capability {
+            resource: Resource::File {
+                name: child.name,
+                data: child.data,
+            },
+            rights: Rights::EXEC,
+        },
+    );
+
+    let frames_before = FRAMES.lock().free_count();
+    let p_delegator = process::spawn_wasm(delegator.name, delegator.data, delegator_caps)
+        .expect("spawn delegator.wasm");
+    assert_eq!(process::wait(p_delegator), ExitStatus::Exited(0));
+    assert!(
+        process::try_wait(p_delegator).is_err(),
+        "waiting twice on one pid did not fail"
+    );
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after refused wait-handle delegation"
+    );
+    println!("test=wasm_delegation: wait handles stay with their spawner, stale waits fail");
 }
 
 /// Tests WASM sandbox containment: an out-of-bounds linear memory read

@@ -351,6 +351,16 @@ expect m7-wasm-caps 0 \
     'spawner\.wasm: child exited 0, secret withheld' \
     'test=wasm_caps: capability-scoped file read and spawn delegation enforced'
 
+# A child's wait handle stays with the process that spawned it:
+# `delegator.wasm` tries to pass it to a second child and gets EPERM, then
+# reaps its child once. Two holders of one handle could each SYS_WAIT, and
+# the second wait on the reaped pid used to panic EL1.
+boot m7-wasm-delegation virt -append test=wasm_delegation
+expect m7-wasm-delegation 0 \
+    'child\.wasm: running' \
+    'delegator\.wasm: wait handle not delegable, child reaped once' \
+    'test=wasm_delegation: wait handles stay with their spawner, stale waits fail'
+
 # WASM sandbox traps: out-of-bounds linear memory read (exit 130) and corrupt
 # binary (exit 129) are contained inside EL0 while a healthy sibling runs and
 # all frames are reclaimed.

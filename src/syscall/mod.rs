@@ -32,6 +32,7 @@ pub const SYS_CLOSE: u64 = 12;
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+pub const ECHILD: i64 = -10;
 pub const ENOMEM: i64 = -12;
 pub const EFAULT: i64 = -14;
 pub const EINVAL: i64 = -22;
@@ -264,7 +265,9 @@ const CAP_SPEC_SIZE: usize = 12;
 /// Spawns a new isolated EL0 WASM process running the `.wasm` bytes referenced
 /// by `file_handle` (requires `Resource::File` + `Rights::EXEC`). Only the
 /// capabilities explicitly listed in `cap_specs_ptr` are delegated to the
-/// child, and their rights are attenuated by `rights_mask`.
+/// child, and their rights are attenuated by `rights_mask`. `Resource::Process`
+/// handles are not delegable (`EPERM`): a child's wait handle stays with the
+/// process that spawned it, so exactly one holder can reap the pid.
 fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
     if cap_count > MAX_CAPS {
         return EINVAL;
@@ -319,6 +322,14 @@ fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
             let Some(parent_cap) = parent_caps.get(parent_handle) else {
                 return EBADF;
             };
+            // A `Resource::Process` handle stays with the process that spawned
+            // the child. `process::wait` is what removes the child's record, so
+            // two holders of one wait handle could both consume it, and the
+            // second would find no record for the pid. `SYS_WAIT` is the only
+            // way to use or drop such a handle, and it consumes it.
+            if matches!(parent_cap.resource, Resource::Process { .. }) {
+                return EPERM;
+            }
             child_caps.insert_at(
                 child_slot,
                 Capability {
@@ -381,9 +392,12 @@ fn sys_wait(proc_handle: u64) -> i64 {
 
     // Drop the Arc<Process> before blocking? Not needed since `wait` returns,
     // and no locks are held here.
-    match process::wait(child_pid) {
-        ExitStatus::Exited(code) => code & 0xff,
-        ExitStatus::Killed { esr, .. } => 256 + (((esr >> 26) & 0x3f) as i64),
+    match process::try_wait(child_pid) {
+        Ok(ExitStatus::Exited(code)) => code & 0xff,
+        Ok(ExitStatus::Killed { esr, .. }) => 256 + (((esr >> 26) & 0x3f) as i64),
+        // The pid has no live record left: already reaped, or never ours. A
+        // handle cannot be forged, but a stale one must never panic EL1.
+        Err(_) => ECHILD,
     }
 }
 
