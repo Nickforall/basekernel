@@ -359,6 +359,13 @@ expect m7-wasm-trap 0 \
     'hello from wasm \(pid [0-9]+\)' \
     'test=wasm_trap: OOB trap \(130\) and corrupt module \(129\) contained, frames reclaimed'
 
+# Frame exhaustion is an error, not a panic: with every frame but one held by
+# the test, a mapping that needs a new page table (and a memory.grow) must
+# fail cleanly, and every frame is accounted for afterwards.
+boot m7-page-oom virt -append test=page_oom
+expect m7-page-oom 0 \
+    'test=page_oom: mapping and memory growth failed cleanly with no frames for page tables'
+
 # Interactive WASM shell: typing `ping` returns `pong`, and `exit` ends cleanly.
 boot_typing m7-wasm-shell virt 'ping\rexit\r' -append test=shell
 expect m7-wasm-shell 0 \

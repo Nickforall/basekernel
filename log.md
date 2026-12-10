@@ -1,5 +1,39 @@
 # basekernel log
 
+## 2026-12-10 — ELL-104: frame exhaustion is ENOMEM, not a panic
+
+**Result.** No allocation on a user-driven path panics EL1 any more when RAM
+runs out. `Tables::new`, `Tables::map` and `Tables::map_page` return a
+`Result`, so `new_table`'s `alloc_zeroed` failure is an error instead of
+`expect("out of memory for page tables")`. `SYS_MEM_GROW` and `SYS_SPAWN` now
+report `ENOMEM` instead, and the process and its siblings keep running.
+
+- `AddressSpace::new` frees the ASID it took if the level 0 table cannot be
+  allocated, so a failed spawn leaks neither.
+- `grow_wasm_memory` reserves room for the page tables the new range needs
+  (one level 3 table per 2 MiB, plus headroom), and if a mapping still fails
+  it unmaps and frees every frame the call mapped and returns `Err`, leaving
+  `wasm_mem_pages` unchanged. `Tables::unmap_page` is new for that rollback.
+  With the reserve and FRAMES held throughout, the rollback cannot run today,
+  so no test reaches it.
+- The rollback invalidates the ASID between unmapping and freeing: the
+  process is usually the running one, so the TLB may already hold the new
+  pages, and a freed frame must not stay reachable through a stale entry.
+  `invalidate_asid` (mmu.S) now starts with `dsb nshst`, so the cleared
+  descriptors reach the table walker before the TLBI. Otherwise a walk
+  between the store and the TLBI could cache the old entry again. QEMU
+  catches neither omission.
+- `shared_wasmrt_frames` returns a `Result` and gives back a partial segment,
+  so a spawn under memory pressure can retry instead of dying.
+- Boot-time callers (`mm::init`, `selftest`) `.expect`: there is no process to
+  return an error to yet.
+
+New check `m7-page-oom` (`test=page_oom`): the test holds every frame but one,
+so a mapping in a fresh region gets its data frame but not a page table, and
+`grow_wasm_memory` cannot fit either. Both must fail cleanly, the address must
+stay unmapped, and every frame must come back. Before the change this boot
+ended in `PANIC at src/mm/paging.rs: out of memory for page tables`.
+
 ## 2026-12-09 - M7B Shell 🎉👋
 
 A lot of this written by hand for fun, so no sloppy log entry for this one...

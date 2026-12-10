@@ -255,12 +255,21 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
-    /// Creates an empty user address space with a fresh ASID and level 0 table.
+    /// Creates an empty user address space with a fresh ASID and level 0 table,
+    /// or an error if all 255 ASIDs are in use or RAM has no frame left for the
+    /// table. Failing leaves no ASID allocated and no frame behind.
     pub fn new(max_frames: usize) -> Result<Self, &'static str> {
         let asid = ASIDS.lock().alloc().ok_or("out of ASIDs")?;
         let tables = {
             let mut frames = FRAMES.lock();
-            Tables::new(&mut frames)
+            match Tables::new(&mut frames) {
+                Ok(tables) => tables,
+                Err(err) => {
+                    drop(frames);
+                    ASIDS.lock().free(asid);
+                    return Err(err);
+                }
+            }
         };
         let ttbr0 = ((asid as u64) << 48) | (tables.root() as u64);
         Ok(Self {
@@ -319,7 +328,7 @@ impl AddressSpace {
             // newly written instructions rather than stale cache contents.
             paging::sync_icache(phys_to_virt(pa), PAGE_SIZE);
             self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, USER_TEXT, &mut frames);
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_TEXT, &mut frames)?;
         }
         Ok(())
     }
@@ -335,7 +344,7 @@ impl AddressSpace {
         for i in 0..pages {
             let pa = self.alloc_frame(&mut frames)?;
             self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames)?;
         }
         Ok(())
     }
@@ -362,7 +371,7 @@ impl AddressSpace {
             // by this AddressSpace, and `chunk.len() <= PAGE_SIZE`.
             unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
             self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, USER_RODATA, &mut frames);
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_RODATA, &mut frames)?;
         }
         Ok(())
     }
@@ -398,14 +407,19 @@ impl AddressSpace {
                 unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
             }
             self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames)?;
         }
         Ok(())
     }
 
     /// Maps permanent shared read-only physical frames at `base_va` with
     /// `attrs` (`USER_TEXT` or `USER_RODATA`) without taking ownership of them.
-    pub fn map_shared_pages(&mut self, base_va: usize, phys_frames: &[usize], attrs: u64) {
+    pub fn map_shared_pages(
+        &mut self,
+        base_va: usize,
+        phys_frames: &[usize],
+        attrs: u64,
+    ) -> Result<(), &'static str> {
         assert!(
             base_va.is_multiple_of(PAGE_SIZE),
             "shared base not page aligned"
@@ -417,8 +431,9 @@ impl AddressSpace {
         let mut frames = FRAMES.lock();
         for (i, &pa) in phys_frames.iter().enumerate() {
             self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, attrs, &mut frames);
+                .map_page(base_va + i * PAGE_SIZE, pa, attrs, &mut frames)?;
         }
+        Ok(())
     }
 
     /// Grows this process's WASM linear memory at `USER_WASM_MEM_BASE` by
@@ -449,13 +464,58 @@ impl AddressSpace {
         }
 
         let mut frames = FRAMES.lock();
-        if frames.free_count() < add_frames {
+        // Page tables for the new range come from the same allocator, so leave
+        // room for them as well: one level 3 table covers 2 MiB, and any new
+        // level 0 to 2 tables are at most one per level per 2 MiB region.
+        // The estimate is generous and FRAMES stays locked, so the rollback
+        // below should never run; it is there so that a mapping failure can
+        // never panic EL1 or leave pages mapped past `wasm_mem_pages`.
+        let bytes = delta_wasm_pages.checked_mul(WASM_PAGE_SIZE).ok_or(())?;
+        let tables = bytes
+            .div_ceil(2 << 20)
+            .checked_mul(4)
+            .ok_or(())?
+            .checked_add(1)
+            .ok_or(())?;
+        if frames.free_count() < add_frames + tables {
             return Err(());
         }
+        let mut mapped = 0;
         for i in 0..add_frames {
-            let pa = self.alloc_frame(&mut frames).map_err(|_| ())?;
-            self.tables_mut()
-                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames);
+            let pa = match self.alloc_frame(&mut frames) {
+                Ok(pa) => pa,
+                Err(_) => break,
+            };
+            if self
+                .tables_mut()
+                .map_page(base_va + i * PAGE_SIZE, pa, USER_DATA, &mut frames)
+                .is_err()
+            {
+                // SAFETY: `pa` was just allocated for this page, is not mapped
+                // anywhere, and nothing else can see it.
+                unsafe { frames.free(pa) };
+                self.owned_frames.pop();
+                break;
+            }
+            mapped += 1;
+        }
+        if mapped < add_frames {
+            // Undo the partial growth so the process keeps a linear memory it
+            // can describe: unmap and free every frame this call mapped.
+            for i in 0..mapped {
+                self.tables_mut().unmap_page(base_va + i * PAGE_SIZE);
+            }
+            // This may be the running process, so the TLB can already hold
+            // the new pages. Invalidate before their frames go back.
+            paging::flush_asid(self.asid);
+            for _ in 0..mapped {
+                if let Some(pa) = self.owned_frames.pop() {
+                    // SAFETY: this frame was allocated for the page just
+                    // unmapped and nothing else can see it.
+                    unsafe { frames.free(pa) };
+                }
+            }
+            return Err(());
         }
         self.wasm_mem_pages = new_pages;
         Ok(old_pages)
@@ -611,38 +671,62 @@ static SHARED_WASMRT: SpinLock<Option<SharedWasmRuntime>> = SpinLock::new(None);
 
 /// Ensures the shared read-only EL0 WASM runtime frames are allocated and
 /// synced in the I-cache, returning `(text_frames, rodata_frames)` clones.
-fn shared_wasmrt_frames() -> (Vec<usize>, Vec<usize>) {
+/// Fails without leaving a partial runtime behind if RAM is used up.
+fn shared_wasmrt_frames() -> Result<(Vec<usize>, Vec<usize>), &'static str> {
     let mut guard = SHARED_WASMRT.lock();
     if guard.is_none() {
         let mut frames = FRAMES.lock();
-        let alloc_segment =
-            |bytes: &[u8], sync_ic: bool, frames: &mut FrameAllocator| -> Vec<usize> {
-                let pages = bytes.len().div_ceil(PAGE_SIZE);
-                let mut list = Vec::with_capacity(pages);
-                for i in 0..pages {
-                    let pa = frames.alloc_zeroed().expect("out of frames for wasmrt");
-                    let start = i * PAGE_SIZE;
-                    let end = (start + PAGE_SIZE).min(bytes.len());
-                    let chunk = &bytes[start..end];
-                    let dst = phys_to_virt(pa) as *mut u8;
-                    // SAFETY: freshly allocated zeroed frame owned exclusively here.
-                    unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
-                    if sync_ic {
-                        paging::sync_icache(phys_to_virt(pa), PAGE_SIZE);
+        let alloc_segment = |bytes: &[u8],
+                             sync_ic: bool,
+                             frames: &mut FrameAllocator|
+         -> Result<Vec<usize>, &'static str> {
+            let pages = bytes.len().div_ceil(PAGE_SIZE);
+            let mut list = Vec::with_capacity(pages);
+            for i in 0..pages {
+                let Some(pa) = frames.alloc_zeroed() else {
+                    // Give back what this segment took; the shared runtime
+                    // stays unallocated so a later spawn can retry.
+                    for page in list.drain(..) {
+                        // SAFETY: allocated here, never published, and
+                        // nothing else can see it.
+                        unsafe { frames.free(page) };
                     }
-                    list.push(pa);
+                    return Err("out of physical frames for wasmrt");
+                };
+                let start = i * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(bytes.len());
+                let chunk = &bytes[start..end];
+                let dst = phys_to_virt(pa) as *mut u8;
+                // SAFETY: freshly allocated zeroed frame owned exclusively here.
+                unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len()) };
+                if sync_ic {
+                    paging::sync_icache(phys_to_virt(pa), PAGE_SIZE);
                 }
-                list
-            };
-        let text_frames = alloc_segment(wasmrt_image::TEXT_BYTES, true, &mut frames);
-        let rodata_frames = alloc_segment(wasmrt_image::RODATA_BYTES, false, &mut frames);
+                list.push(pa);
+            }
+            Ok(list)
+        };
+        let text_frames = alloc_segment(wasmrt_image::TEXT_BYTES, true, &mut frames)?;
+        let rodata_frames = match alloc_segment(wasmrt_image::RODATA_BYTES, false, &mut frames) {
+            Ok(rodata_frames) => rodata_frames,
+            Err(err) => {
+                // SAFETY: the text frames were allocated here and never
+                // published; nothing else can see them.
+                unsafe {
+                    for page in text_frames {
+                        frames.free(page);
+                    }
+                }
+                return Err(err);
+            }
+        };
         *guard = Some(SharedWasmRuntime {
             text_frames,
             rodata_frames,
         });
     }
     let rt = guard.as_ref().unwrap();
-    (rt.text_frames.clone(), rt.rodata_frames.clone())
+    Ok((rt.text_frames.clone(), rt.rodata_frames.clone()))
 }
 
 /// Spawns a new EL0 WASM process: maps the shared immutable WASM interpreter
@@ -654,14 +738,14 @@ pub fn spawn_wasm(
     wasm_bytes: &[u8],
     caps: CapabilityTable,
 ) -> Result<Pid, &'static str> {
-    let (text_frames, rodata_frames) = shared_wasmrt_frames();
+    let (text_frames, rodata_frames) = shared_wasmrt_frames()?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES)?;
 
     // Shared immutable interpreter code (r-x, PXN=1) and constants (r--, UXN=1, PXN=1).
-    space.map_shared_pages(wasmrt_image::TEXT_VA, &text_frames, USER_TEXT);
+    space.map_shared_pages(wasmrt_image::TEXT_VA, &text_frames, USER_TEXT)?;
     if !rodata_frames.is_empty() {
-        space.map_shared_pages(wasmrt_image::RODATA_VA, &rodata_frames, USER_RODATA);
+        space.map_shared_pages(wasmrt_image::RODATA_VA, &rodata_frames, USER_RODATA)?;
     }
     // Private interpreter .data + .bss (rw-, UXN=1, PXN=1).
     if wasmrt_image::DATA_MEMSZ > 0 {

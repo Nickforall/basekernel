@@ -56,6 +56,7 @@ pub fn run_requested() -> bool {
             "wasm_hello" => wasm_hello(),
             "wasm_caps" => wasm_caps(),
             "wasm_trap" => wasm_trap(),
+            "page_oom" => page_table_out_of_frames(),
             "shell" => wasm_shell(),
             _ => panic!("unknown test: {name}"),
         }
@@ -886,6 +887,68 @@ fn wasm_trap() {
         "frames leaked after WASM traps"
     );
     println!("test=wasm_trap: OOB trap (130) and corrupt module (129) contained, frames reclaimed");
+}
+
+/// Frame exhaustion must fail an EL0-visible operation, not panic EL1.
+///
+/// Takes every frame but one from the global allocator, so mapping a page in a
+/// fresh region can allocate the data frame but not the level 0..2 table that
+/// reaches it, and checks that the mapping (and a linear-memory growth) reports
+/// an error instead. Then gives every frame back and checks the allocator is
+/// where it started, the same way the other tests measure leaks.
+fn page_table_out_of_frames() {
+    let frames_before = FRAMES.lock().free_count();
+    let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES).unwrap();
+    // A page in a region with no tables yet: the walk for it needs a new level
+    // 0 or 1 table, which is exactly what used to hit the `.expect`.
+    let fresh_va = 0x0000_0000_4000_0000;
+    assert!(fresh_va < platform::USER_ADDR_LIMIT);
+
+    // Hold every frame but one, so the page itself fits and its table does not.
+    let mut held: Vec<usize> = Vec::new();
+    {
+        let mut frames = FRAMES.lock();
+        while frames.free_count() > 1 {
+            match frames.alloc() {
+                Some(frame) => held.push(frame),
+                None => break,
+            }
+        }
+        assert_eq!(frames.free_count(), 1, "could not leave exactly one frame");
+    }
+
+    assert!(
+        space.map_zeroed_data(fresh_va, 1).is_err(),
+        "mapping without a frame for its page table succeeded"
+    );
+    assert!(
+        space.grow_wasm_memory(1).is_err(),
+        "growing linear memory without frames succeeded"
+    );
+    // The failed mapping left nothing mapped at the fresh address.
+    assert!(
+        space.copy_to_user(fresh_va, b"x").is_err(),
+        "a failed mapping left the page reachable"
+    );
+
+    // Give the frames back: the allocator must end up where it started.
+    {
+        let mut frames = FRAMES.lock();
+        for frame in held.drain(..) {
+            // SAFETY: these frames came from this allocator above and nothing
+            // uses them any more.
+            unsafe { frames.free(frame) };
+        }
+    }
+    drop(space);
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after an out-of-frames mapping failure"
+    );
+    println!(
+        "test=page_oom: mapping and memory growth failed cleanly with no frames for page tables"
+    );
 }
 
 /// Boots the interactive `sh.wasm` shell with console read+write capability

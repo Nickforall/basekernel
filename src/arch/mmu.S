@@ -85,13 +85,15 @@ switch_user_tables:
 
 // invalidate_asid
 //   Invalidates all EL1&0 TLB entries on this core tagged with `asid`.
-//   Must be called before reusing an ASID or freeing the page tables of a
-//   dead address space (once TTBR0_EL1 no longer points to it).
+//   Must be called before reusing an ASID, freeing the page tables of a
+//   dead address space (once TTBR0_EL1 no longer points to it), or freeing
+//   a frame whose descriptor was just cleared.
 //   Expects: x0 = asid (8-bit, 1..=255).
 //   Clobbers: x0.  Returns: nothing.  Uses no stack.
     .global invalidate_asid
     .type   invalidate_asid, %function
 invalidate_asid:
+    dsb     nshst                   // descriptor writes reach the walker before the TLBI
     lsl     x0, x0, #48             // TLBI ASIDE1 takes the ASID in bits [63:48]
     tlbi    aside1, x0              // invalidate every TLB entry with this ASID
     dsb     nsh                     // wait for completion on this core
