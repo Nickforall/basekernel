@@ -120,7 +120,8 @@ pub fn init() {
     // --- The kernel's tables ---
     // All of RAM, with text and rodata read-only, then the devices. The
     // kernel image is part of RAM, so it needs no mapping of its own.
-    let mut kernel_tables = Tables::new(&mut frames);
+    let mut kernel_tables =
+        Tables::new(&mut frames).expect("no frame for the kernel's level 0 table");
     for (range, attrs) in [
         (ram.start..text.start, KERNEL_DATA),
         (text.clone(), KERNEL_TEXT),
@@ -134,7 +135,7 @@ pub fn init() {
     }
     // The lower half gets a table that maps nothing, so a null pointer, or
     // any other address below the upper half, faults.
-    let empty_tables = Tables::new(&mut frames);
+    let empty_tables = Tables::new(&mut frames).expect("no frame for the empty level 0 table");
     EMPTY_TTBR0.store(empty_tables.root() as u64, Ordering::Relaxed);
     let table_frames = frames_at_start - frames.free_count();
     drop(frames);
@@ -163,13 +164,16 @@ pub fn init() {
     );
 }
 
-/// Maps the physical range `range` at phys_to_virt with the given kind.
+/// Maps the physical range `range` at phys_to_virt with the given kind. Boot
+/// time: a bad range or no freed frame left is a fatal kernel bug.
 fn map_phys(tables: &mut Tables, range: Range<usize>, attrs: u64, frames: &mut FrameAllocator) {
-    tables.map(
-        phys_to_virt(range.start),
-        range.start,
-        range.len(),
-        attrs,
-        frames,
-    );
+    tables
+        .map(
+            phys_to_virt(range.start),
+            range.start,
+            range.len(),
+            attrs,
+            frames,
+        )
+        .expect("mapping kernel or device memory failed");
 }

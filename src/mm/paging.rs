@@ -118,11 +118,12 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// An empty tree: a level 0 table with no valid descriptors.
-    pub fn new(frames: &mut FrameAllocator) -> Self {
-        Self {
-            root: new_table(frames),
-        }
+    /// An empty tree: a level 0 table with no valid descriptors, or an error
+    /// if `frames` has no frame left for it.
+    pub fn new(frames: &mut FrameAllocator) -> Result<Self, &'static str> {
+        Ok(Self {
+            root: new_table(frames)?,
+        })
     }
 
     /// Physical address of the level 0 table, for TTBR0_EL1 or TTBR1_EL1.
@@ -172,6 +173,9 @@ impl Tables {
     /// with the descriptor bits `attrs` (one of the kinds above). All three
     /// must be multiples of the page size. Panics if a page is already
     /// mapped: changing a live mapping needs more care than this does.
+    /// Returns an error, keeping the pages mapped so far, if a level 0 to 2
+    /// table for a page cannot be allocated; the pages already mapped stay
+    /// part of this tree, which the caller frees as a whole.
     pub fn map(
         &mut self,
         va: usize,
@@ -179,7 +183,7 @@ impl Tables {
         size: usize,
         attrs: u64,
         frames: &mut FrameAllocator,
-    ) {
+    ) -> Result<(), &'static str> {
         assert!(
             va.is_multiple_of(PAGE_SIZE)
                 && pa.is_multiple_of(PAGE_SIZE)
@@ -187,11 +191,20 @@ impl Tables {
             "map({va:#x}, {pa:#x}, {size:#x}): not page aligned"
         );
         for offset in (0..size).step_by(PAGE_SIZE) {
-            self.map_page(va + offset, pa + offset, attrs, frames);
+            self.map_page(va + offset, pa + offset, attrs, frames)?;
         }
+        Ok(())
     }
 
-    pub fn map_page(&mut self, va: usize, pa: usize, attrs: u64, frames: &mut FrameAllocator) {
+    /// Maps one page, making the level 0 to 2 tables it needs. Returns
+    /// "out of physical frames" if there is no frame left for a new table.
+    pub fn map_page(
+        &mut self,
+        va: usize,
+        pa: usize,
+        attrs: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), &'static str> {
         // Levels 0 to 2: follow the table pointers, making tables as needed.
         let mut table = self.root;
         for level in 0..3 {
@@ -207,7 +220,7 @@ impl Tables {
                 );
                 (desc & DESC_ADDR_MASK) as usize
             } else {
-                let next = new_table(frames);
+                let next = new_table(frames)?;
                 // SAFETY: as above. Volatile because the MMU reads this
                 // memory and the compiler cannot see that read.
                 unsafe { entry.write_volatile(next as u64 | DESC_TABLE) };
@@ -224,6 +237,34 @@ impl Tables {
             );
             entry.write_volatile(pa as u64 | attrs | DESC_PAGE);
         }
+        Ok(())
+    }
+    /// Clears the level 3 descriptor mapping `va`, so the page it pointed at is
+    /// no longer reachable. The caller still owns that frame and must free it,
+    /// and must flush the ASID's TLB entries before the address is reused.
+    /// Panics if `va` is not mapped: only a page this tree mapped is unmapped.
+    pub fn unmap_page(&mut self, va: usize) {
+        let mut table = self.root;
+        for level in 0..3 {
+            let entry = entry(table, index(va, level));
+            // SAFETY: `table` is a live table frame owned by this tree, and
+            // all RAM is mapped at `phys_to_virt`.
+            let desc = unsafe { entry.read_volatile() };
+            assert!(
+                desc & DESC_VALID != 0 && desc & 0b11 == DESC_TABLE,
+                "{va:#x}: level {level} is not a table"
+            );
+            table = (desc & DESC_ADDR_MASK) as usize;
+        }
+        let entry = entry(table, index(va, 3));
+        // SAFETY: as above. Volatile because the MMU reads this memory.
+        unsafe {
+            assert!(
+                entry.read_volatile() & DESC_VALID != 0,
+                "{va:#x} is not mapped"
+            );
+            entry.write_volatile(0);
+        }
     }
 }
 
@@ -238,11 +279,12 @@ fn entry(table: usize, index: usize) -> *mut u64 {
     (phys_to_virt(table) as *mut u64).wrapping_add(index)
 }
 
-/// A zeroed frame for a new table: 512 invalid descriptors.
-fn new_table(frames: &mut FrameAllocator) -> usize {
+/// A zeroed frame for a new table: 512 invalid descriptors, or an error if
+/// the frame allocator has nothing left to give.
+fn new_table(frames: &mut FrameAllocator) -> Result<usize, &'static str> {
     frames
         .alloc_zeroed()
-        .expect("out of memory for page tables")
+        .ok_or("out of physical frames for page tables")
 }
 
 /// Recursively frees `table` (at `level`, 0..=3) and any child tables below it.
