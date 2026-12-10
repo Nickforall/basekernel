@@ -22,19 +22,20 @@ process and the console session with it.
   `process::wait` stays as the kernel-side wrapper that `expect`s, for pids the
   kernel spawned itself (`kmain`'s shell, selftest); no EL0 path reaches it.
 
-**Tests.** New `test=wasm_delegation` (`delegator.wasm` -> `child.wasm` +
-`waiter.wasm`, check `m7-wasm-delegation`): the delegator tries to hand its
-child's wait handle to the waiter and requires `EPERM`, reaps the child exactly
-once itself, and gets `EBADF` the second time; the waiter, which only got
-console write, must find no wait handle (`EBADF`) and exit cleanly. Reverting
-either half of the fix makes it fail - reverted delegation panics at
-`process::wait` (`process record vanished`), reverted `try_wait` panics there
-too. The check also asserts frames are reclaimed.
+**Tests.** New `test=wasm_delegation` (`delegator.wasm` -> `child.wasm`,
+check `m7-wasm-delegation`). The delegator spawns a child and then tries to
+pass the child's wait handle to a second child, which must fail with `EPERM`.
+It reaps the child once and gets `EBADF` the second time. Without the
+`sys_spawn` check the delegator exits 2. The kernel side then calls
+`try_wait` on the already reaped delegator pid and requires an error. The
+check also asserts that frames are reclaimed. With the fix, EL0 has no way to
+reach the `ECHILD` path, so that `try_wait` call is the only test of it.
 
-**Contract change for `.wasm` app authors.** `wait` on a capability that is not
-a live Process handle now returns `ECHILD` rather than killing the machine, and
+**Contract change for `.wasm` app authors.** `wait` on a Process handle whose
+pid has no live record returns `ECHILD` rather than killing the machine, and
 `spawn` with a Process handle in its spec list returns `EPERM`. No shipped app
 did either.
+
 ## 2026-12-10 — ELL-104: frame exhaustion is ENOMEM, not a panic
 
 **Result.** No allocation on a user-driven path panics EL1 any more when RAM

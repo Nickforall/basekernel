@@ -465,7 +465,7 @@ fn user_processes() {
         CapabilityTable::with_console_write(),
         b'W' as u64,
     );
-    assert_eq!(wait(warmup), ExitStatus::Exited(0));
+    assert_eq!(process::wait(warmup), ExitStatus::Exited(0));
 
     let frames_before = FRAMES.lock().free_count();
     let heap_before = heap::stats();
@@ -502,8 +502,8 @@ fn user_processes() {
         b'B' as u64,
     );
     assert_ne!(pid_a, pid_b);
-    assert_eq!(wait(pid_a), ExitStatus::Exited(0));
-    assert_eq!(wait(pid_b), ExitStatus::Exited(0));
+    assert_eq!(process::wait(pid_a), ExitStatus::Exited(0));
+    assert_eq!(process::wait(pid_b), ExitStatus::Exited(0));
 
     assert_eq!(
         FRAMES.lock().free_count(),
@@ -538,8 +538,8 @@ fn user_preempt() {
         CapabilityTable::empty(),
         ITERS,
     );
-    assert_eq!(wait(p1), ExitStatus::Exited(0));
-    assert_eq!(wait(p2), ExitStatus::Exited(0));
+    assert_eq!(process::wait(p1), ExitStatus::Exited(0));
+    assert_eq!(process::wait(p2), ExitStatus::Exited(0));
     let preemptions = sched::stats().1 - preemptions_before;
     assert!(preemptions > 0, "EL0 spin loops were never preempted");
     println!("test=user_preempt: EL0 preempted {preemptions} times, registers intact");
@@ -847,14 +847,16 @@ fn wasm_caps() {
     println!("test=wasm_caps: capability-scoped file read and spawn delegation enforced");
 }
 
-/// Tests that a `Resource::Process` wait handle cannot be delegated through
-/// `SYS_SPAWN` (`delegator.wasm` -> `waiter.wasm`): the second holder would
-/// otherwise reach `process::wait` for a pid the first holder already reaped,
-/// and `wait` must return an error rather than panic EL1 either way.
+/// Tests that a child's wait handle stays with the process that spawned it.
+/// `delegator.wasm` spawns `child.wasm`, tries to pass the wait handle to a
+/// second child and must get `EPERM`, then reaps its child once and gets
+/// `EBADF` the second time. Before the fix, the second child could hold the
+/// same handle, and the second `SYS_WAIT` for one pid panicked EL1. Also
+/// checks that the kernel's `try_wait` answers an already reaped pid with an
+/// error, which `SYS_WAIT` turns into `ECHILD`.
 fn wasm_delegation() {
     let delegator = fs::find("delegator.wasm").expect("delegator.wasm missing");
     let child = fs::find("child.wasm").expect("child.wasm missing");
-    let waiter = fs::find("waiter.wasm").expect("waiter.wasm missing");
 
     // Warm up shared runtime frames and Vec capacities before measuring.
     let warm = process::spawn_wasm(
@@ -863,7 +865,7 @@ fn wasm_delegation() {
         CapabilityTable::with_console_write(),
     )
     .expect("spawn warmup child.wasm");
-    assert_eq!(wait_pid(warm), ExitStatus::Exited(0));
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
 
     let mut delegator_caps = CapabilityTable::with_console_write();
     delegator_caps.insert_at(
@@ -876,31 +878,21 @@ fn wasm_delegation() {
             rights: Rights::EXEC,
         },
     );
-    delegator_caps.insert_at(
-        3,
-        Capability {
-            resource: Resource::File {
-                name: waiter.name,
-                data: waiter.data,
-            },
-            rights: Rights::EXEC,
-        },
-    );
 
     let frames_before = FRAMES.lock().free_count();
     let p_delegator = process::spawn_wasm(delegator.name, delegator.data, delegator_caps)
         .expect("spawn delegator.wasm");
-    assert_eq!(
-        wait_pid(p_delegator),
-        ExitStatus::Exited(0),
-        "a wait handle left its spawner, or a stale wait panicked EL1"
+    assert_eq!(process::wait(p_delegator), ExitStatus::Exited(0));
+    assert!(
+        process::try_wait(p_delegator).is_err(),
+        "waiting twice on one pid did not fail"
     );
     assert_eq!(
         FRAMES.lock().free_count(),
         frames_before,
         "frames leaked after refused wait-handle delegation"
     );
-    println!("test=wasm_delegation: wait handles stay with their spawner, stale waits return ECHILD");
+    println!("test=wasm_delegation: wait handles stay with their spawner, stale waits fail");
 }
 
 /// Tests WASM sandbox containment: an out-of-bounds linear memory read
