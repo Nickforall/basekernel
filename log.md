@@ -1,5 +1,40 @@
 # basekernel log
 
+## 2026-12-10 - Process wait handles are not delegable
+
+**The bug.** `SYS_SPAWN` copied any listed parent capability into the child,
+including a `Resource::Process` handle. Two holders of the wait handle for one
+pid could then both call `SYS_WAIT`: each consumes its own handle, so the second
+call reached `process::wait(pid)` after the first had already removed the
+process record, and `.expect("wait on unknown pid")` panicked EL1. An
+unprivileged EL0 app could therefore stop the machine, killing every sibling
+process and the console session with it.
+
+**The fix.**
+
+- `sys_spawn` refuses a `Resource::Process` parent handle with `EPERM`, so a
+  child's wait handle stays with the process that spawned the child. That is
+  the only way such a handle is ever minted, so exactly one process can reap a
+  pid. `SYS_WAIT` consumes the handle; `SYS_CLOSE` still refuses it.
+- `process::try_wait` returns `Result<ExitStatus, _>` instead of panicking, and
+  also refuses to wait on the caller's own pid (which would make `sched::join`
+  panic). `SYS_WAIT` turns its error into `-ECHILD` (new errno, `sdk.rs` too).
+  `process::wait` stays as the kernel-side wrapper that `expect`s, for pids the
+  kernel spawned itself (`kmain`'s shell, selftest); no EL0 path reaches it.
+
+**Tests.** New `test=wasm_delegation` (`delegator.wasm` -> `child.wasm` +
+`waiter.wasm`, check `m7-wasm-delegation`): the delegator tries to hand its
+child's wait handle to the waiter and requires `EPERM`, reaps the child exactly
+once itself, and gets `EBADF` the second time; the waiter, which only got
+console write, must find no wait handle (`EBADF`) and exit cleanly. Reverting
+either half of the fix makes it fail - reverted delegation panics at
+`process::wait` (`process record vanished`), reverted `try_wait` panics there
+too. The check also asserts frames are reclaimed.
+
+**Contract change for `.wasm` app authors.** `wait` on a capability that is not
+a live Process handle now returns `ECHILD` rather than killing the machine, and
+`spawn` with a Process handle in its spec list returns `EPERM`. No shipped app
+did either.
 ## 2026-12-10 — ELL-104: frame exhaustion is ENOMEM, not a panic
 
 **Result.** No allocation on a user-driven path panics EL1 any more when RAM
