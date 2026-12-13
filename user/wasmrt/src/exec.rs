@@ -407,6 +407,46 @@ impl Vm {
                 let ret = syscall::close(handle as u64);
                 self.push(ret as u32 as u64)?;
             }
+            HostFn::Pwrite => {
+                let len = self.pop_u32()?;
+                let ptr = self.pop_u32()?;
+                let offset = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(ptr, len)?;
+                let ret = syscall::pwrite(handle as u64, offset as usize, addr, len as usize);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Create => {
+                let rights = self.pop_u32()?;
+                let name_len = self.pop_u32()?;
+                let name_ptr = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(name_ptr, name_len)?;
+                let ret = syscall::create(handle as u64, addr, name_len as usize, rights as u64);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Mkdir => {
+                let name_len = self.pop_u32()?;
+                let name_ptr = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(name_ptr, name_len)?;
+                let ret = syscall::mkdir(handle as u64, addr, name_len as usize);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Unlink => {
+                let name_len = self.pop_u32()?;
+                let name_ptr = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let addr = self.check_mem_range(name_ptr, name_len)?;
+                let ret = syscall::unlink(handle as u64, addr, name_len as usize);
+                self.push(ret as u32 as u64)?;
+            }
+            HostFn::Truncate => {
+                let new_size = self.pop_u32()?;
+                let handle = self.pop_u32()?;
+                let ret = syscall::truncate(handle as u64, new_size as u64);
+                self.push(ret as u32 as u64)?;
+            }
         }
         Ok(())
     }

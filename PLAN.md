@@ -75,8 +75,9 @@ basekernel/
     mm/                mod.rs (init, phys_to_virt), frame.rs, paging.rs, heap.rs
     sched/             mod.rs (run queues, spawn/yield/sleep/exit/join, preemption), thread.rs
     process/           mod.rs (AddressSpace, Process, capability table, spawn/wait)
-    syscall/           mod.rs (SVC dispatch, write/exit/yield/getpid/sleep, user copy)
-    fs/                the built-in read-only file system: what ships (sh.wasm, hello.wasm, readme.txt)
+    syscall/           mod.rs (SVC dispatch, read/pwrite/open/create/mkdir/unlink/truncate, user copy)
+    fs/                mod.rs (VFS traits, static root, mount at /disk), block.rs (BlockDevice, RamDisk),
+                       fat.rs (read-write FAT16/FAT32 adapter and formatter, 8.3 short names)
   user/
     wasmrt/            the EL0 WASM interpreter, shared by every process
     apps/              shipped .wasm apps, and sdk.rs, which every app includes

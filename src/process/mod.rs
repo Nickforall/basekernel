@@ -17,7 +17,7 @@
 //!   referenced through a handle in the process's `CapabilityTable`.
 
 use crate::arch::sysreg;
-use crate::fs::{self, ROOT_DIRECTORY};
+use crate::fs::{self, DirNode, FileNode};
 use crate::mm::frame::{FRAMES, FrameAllocator};
 use crate::mm::paging::{
     self, DESC_AP_RO, DESC_AP_USER, DESC_VALID, Tables, USER_DATA, USER_RODATA, USER_TEXT,
@@ -31,6 +31,7 @@ use crate::platform::{
 use crate::platform::{USER_CODE_BASE, USER_DATA_BASE, USER_STACK_PAGES};
 use crate::sched::{self, thread::ThreadId};
 use crate::sync::SpinLock;
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -93,27 +94,23 @@ impl Rights {
 }
 
 /// What a capability handle grants access to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Resource {
     /// Serial console (UART0).
     Console,
-    /// One read-only file in the in-memory file system.
-    File {
-        name: &'static str,
-        data: &'static [u8],
-    },
+    /// A file node (static in-memory file or dynamic VFS/FAT file).
+    File(Arc<dyn FileNode>),
     /// A child process spawned by this process (for `SYS_WAIT`).
-    Process {
-        pid: Pid,
-    },
-    /// A directory in the in-memory file system. READ allows `SYS_READDIR`.
+    Process { pid: Pid },
+    /// A directory node (static tree, mount root, or FAT directory). READ
+    /// allows `SYS_READDIR`, WRITE allows `SYS_CREATE`/`SYS_MKDIR`/`SYS_UNLINK`.
     /// `SYS_OPEN` mints capabilities for its entries, with rights limited to
     /// the directory's own, so this is the ceiling for everything below it.
-    Directory(&'static fs::DirectoryEntry),
+    Directory(Arc<dyn DirNode>),
 }
 
 /// An unforgeable kernel-held handle granting `rights` on `resource`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Capability {
     pub resource: Resource,
     pub rights: Rights,
@@ -130,7 +127,7 @@ impl CapabilityTable {
     /// An empty table granting zero capabilities.
     pub const fn empty() -> Self {
         Self {
-            slots: [None; MAX_CAPS],
+            slots: [const { None }; MAX_CAPS],
         }
     }
 
@@ -161,15 +158,16 @@ impl CapabilityTable {
         table
     }
 
-    /// Adds the root directory on `CAP_ROOT_DIR` with READ (list it, open
-    /// entries for reading) and EXEC (open entries to run them). The file
-    /// system is read-only, so WRITE is never granted.
+    /// Adds the VFS root directory on `CAP_ROOT_DIR` with READ, WRITE and EXEC.
+    /// The static files under `/` remain read-only (`EROFS` on write), while
+    /// the mounted FAT RAM disk at `/disk` allows reads, writes, creation and
+    /// deletion.
     pub fn with_fs_root(mut self) -> Self {
         self.insert_at(
             CAP_ROOT_DIR,
             Capability {
-                resource: Resource::Directory(&ROOT_DIRECTORY),
-                rights: Rights::READ.union(Rights::EXEC),
+                resource: Resource::Directory(fs::root()),
+                rights: Rights::READ.union(Rights::WRITE).union(Rights::EXEC),
             },
         );
         self
@@ -183,7 +181,7 @@ impl CapabilityTable {
 
     /// Looks up `handle`, or returns `None` if empty or out of range.
     pub fn get(&self, handle: usize) -> Option<Capability> {
-        self.slots.get(handle).copied().flatten()
+        self.slots.get(handle).cloned().flatten()
     }
 
     /// Inserts `cap` into the lowest free slot (skipping slot 0 so valid
@@ -646,7 +644,7 @@ pub enum ExitStatus {
 /// Kernel state for one EL0 process, shared by its thread and syscalls via Arc.
 pub struct Process {
     pub pid: Pid,
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     /// Immutable TTBR0_EL1 value (`(asid << 48) | l0_phys`), readable by the
     /// scheduler without taking `address_space`'s lock.
     pub ttbr0: u64,
@@ -759,10 +757,11 @@ fn shared_wasmrt_frames() -> Result<(Vec<usize>, Vec<usize>), &'static str> {
 /// or thread slots (`sched::MAX_THREADS`) run out. `SYS_SPAWN` returns that
 /// as `ENOMEM`.
 pub fn spawn_wasm(
-    name: &'static str,
+    name: impl Into<Cow<'static, str>>,
     wasm_bytes: &[u8],
     caps: CapabilityTable,
 ) -> Result<Pid, &'static str> {
+    let name: Cow<'static, str> = name.into();
     let (text_frames, rodata_frames) = shared_wasmrt_frames()?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES)?;
@@ -789,7 +788,7 @@ pub fn spawn_wasm(
     let ttbr0 = space.ttbr0();
     let process = Arc::new(Process {
         pid,
-        name,
+        name: name.clone(),
         ttbr0,
         address_space: SpinLock::new(space),
         caps: SpinLock::new(caps),
@@ -862,7 +861,7 @@ pub fn spawn(
     let ttbr0 = space.ttbr0();
     let process = Arc::new(Process {
         pid,
-        name,
+        name: Cow::Borrowed(name),
         ttbr0,
         address_space: SpinLock::new(space),
         caps: SpinLock::new(caps),

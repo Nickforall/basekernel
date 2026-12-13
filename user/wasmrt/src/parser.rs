@@ -88,6 +88,11 @@ pub enum HostFn {
     ReadDir,
     Open,
     Close,
+    Pwrite,
+    Create,
+    Mkdir,
+    Unlink,
+    Truncate,
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +371,11 @@ impl Module {
                 b"readdir" => HostFn::ReadDir,
                 b"open" => HostFn::Open,
                 b"close" => HostFn::Close,
+                b"pwrite" => HostFn::Pwrite,
+                b"create" => HostFn::Create,
+                b"mkdir" => HostFn::Mkdir,
+                b"unlink" => HostFn::Unlink,
+                b"truncate" => HostFn::Truncate,
                 _ => return Err(TRAP_PARSE),
             };
             self.imports[self.import_count] = ImportFunc { type_idx, host };

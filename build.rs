@@ -30,6 +30,7 @@ const TEST_APPS: &[&str] = &[
     "hog",
     "storm",
     "fs_test",
+    "fat_test",
 ];
 
 fn main() {

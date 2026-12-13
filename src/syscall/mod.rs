@@ -9,7 +9,7 @@
 use crate::arch::trap::TrapFrame;
 use crate::console;
 use crate::drivers::timer;
-use crate::fs::Entry;
+use crate::fs::{FsError, Node, NodeKind};
 use crate::process::{self, Capability, CapabilityTable, ExitStatus, MAX_CAPS, Resource, Rights};
 use crate::sched;
 
@@ -27,25 +27,39 @@ pub const SYS_UPTIME: u64 = 9;
 pub const SYS_READDIR: u64 = 10;
 pub const SYS_OPEN: u64 = 11;
 pub const SYS_CLOSE: u64 = 12;
+pub const SYS_PWRITE: u64 = 13;
+pub const SYS_CREATE: u64 = 14;
+pub const SYS_MKDIR: u64 = 15;
+pub const SYS_UNLINK: u64 = 16;
+pub const SYS_TRUNCATE: u64 = 17;
 
 // Negative error codes returned in x0.
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
 pub const ENOMEM: i64 = -12;
 pub const EFAULT: i64 = -14;
+pub const EEXIST: i64 = -17;
+pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
 pub const EMFILE: i64 = -24;
+pub const ENOSPC: i64 = -28;
+pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
+pub const ENOTEMPTY: i64 = -39;
 
-/// Maximum bytes accepted by a single `SYS_WRITE` or `SYS_READ` call. Bounds
-/// kernel stack work and prevents a process from monopolizing the CPU.
+/// Maximum bytes accepted by a single `SYS_WRITE`, `SYS_READ`, or `SYS_PWRITE`
+/// call. Bounds kernel stack work and prevents a process from monopolizing the CPU.
 const MAX_IO_LEN: usize = 4096;
 
-/// Longest name `SYS_OPEN` accepts. Bounds the kernel stack buffer it is
-/// copied into.
+/// Longest name `SYS_OPEN`, `SYS_CREATE`, `SYS_MKDIR`, and `SYS_UNLINK` accept.
+/// Bounds the kernel stack buffer it is copied into.
 const MAX_NAME_LEN: usize = 64;
+
+/// Upper bound on a `.wasm` binary loaded via `SYS_SPAWN` from dynamic storage.
+const MAX_WASM_BYTES: usize = 1 << 20;
 
 /// A `SYS_READDIR` record is this header followed by the entry's name:
 /// `kind: u32` (`DIRENT_FILE` or `DIRENT_DIR`) and `size: u32` (bytes for a
@@ -53,6 +67,19 @@ const MAX_NAME_LEN: usize = 64;
 const DIRENT_HEADER_LEN: usize = 8;
 const DIRENT_FILE: u32 = 0;
 const DIRENT_DIR: u32 = 1;
+
+fn fs_err(err: FsError) -> i64 {
+    match err {
+        FsError::NotFound => ENOENT,
+        FsError::AlreadyExists => EEXIST,
+        FsError::IsADirectory => EISDIR,
+        FsError::NotEmpty => ENOTEMPTY,
+        FsError::InvalidName | FsError::InvalidInput => EINVAL,
+        FsError::ReadOnly => EROFS,
+        FsError::NoSpace => ENOSPC,
+        FsError::Io => EIO,
+    }
+}
 
 /// Dispatches an `svc #0` from EL0, updating `frame.x[0]` with the result
 /// (unless the syscall is `exit`, which never returns).
@@ -105,10 +132,50 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_CLOSE => {
             frame.x[0] = sys_close(a0) as u64;
         }
+        SYS_PWRITE => {
+            frame.x[0] = sys_pwrite(a0, a1 as usize, a2 as usize, a3 as usize) as u64;
+        }
+        SYS_CREATE => {
+            frame.x[0] = sys_create(a0, a1 as usize, a2 as usize, a3) as u64;
+        }
+        SYS_MKDIR => {
+            frame.x[0] = sys_mkdir(a0, a1 as usize, a2 as usize) as u64;
+        }
+        SYS_UNLINK => {
+            frame.x[0] = sys_unlink(a0, a1 as usize, a2 as usize) as u64;
+        }
+        SYS_TRUNCATE => {
+            frame.x[0] = sys_truncate(a0, a1) as u64;
+        }
         _ => {
             frame.x[0] = ENOSYS as u64;
         }
     }
+}
+
+/// Copies a single entry name from user memory into `name_buf` and validates UTF-8.
+fn copy_name_from_user<'a>(
+    proc: &process::Process,
+    name_va: usize,
+    name_len: usize,
+    name_buf: &'a mut [u8; MAX_NAME_LEN],
+    empty_err: i64,
+) -> Result<&'a str, i64> {
+    if name_len > MAX_NAME_LEN {
+        return Err(EINVAL);
+    }
+    if name_len == 0 {
+        return Err(empty_err);
+    }
+    if proc
+        .address_space
+        .lock()
+        .copy_from_user(name_va, &mut name_buf[..name_len])
+        .is_err()
+    {
+        return Err(EFAULT);
+    }
+    core::str::from_utf8(&name_buf[..name_len]).map_err(|_| empty_err)
 }
 
 /// `write(handle, buf, len) -> bytes_written | -errno`
@@ -131,7 +198,7 @@ fn sys_write(handle: u64, buf_va: usize, len: usize) -> i64 {
         }
     };
 
-    if cap.resource != Resource::Console || !cap.rights.contains(Rights::WRITE) {
+    if !matches!(cap.resource, Resource::Console) || !cap.rights.contains(Rights::WRITE) {
         return EPERM;
     }
 
@@ -173,7 +240,8 @@ fn sys_write(handle: u64, buf_va: usize, len: usize) -> i64 {
 /// Reads from a `Resource::File` (starting at byte `offset`) or
 /// `Resource::Console` (blocking until at least one byte arrives) with
 /// `Rights::READ`, writing into user memory through `copy_to_user` (which
-/// checks EL0 write permissions on every page).
+/// checks EL0 write permissions on every page). Never nests FS and
+/// `address_space` locks.
 fn sys_read(handle: u64, offset: usize, buf_va: usize, len: usize) -> i64 {
     let proc = sched::current_process().expect("SVC from kernel thread");
 
@@ -195,18 +263,46 @@ fn sys_read(handle: u64, offset: usize, buf_va: usize, len: usize) -> i64 {
     }
 
     match cap.resource {
-        Resource::File { data, .. } => {
-            let slice = data.get(offset..).unwrap_or(&[]);
-            let to_copy = slice.len().min(len);
+        Resource::File(file) => {
             if proc
                 .address_space
                 .lock()
-                .copy_to_user(buf_va, &slice[..to_copy])
+                .validate_user_range(buf_va, len, true)
                 .is_err()
             {
                 return EFAULT;
             }
-            to_copy as i64
+            if len == 0 {
+                return 0;
+            }
+            let mut tmp = [0u8; 512];
+            let mut done = 0usize;
+            while done < len {
+                let want = (len - done).min(tmp.len());
+                let Some(off) = offset.checked_add(done) else {
+                    return EINVAL;
+                };
+                let n = match file.read_at(off, &mut tmp[..want]) {
+                    Ok(n) => n,
+                    Err(err) => return if done > 0 { done as i64 } else { fs_err(err) },
+                };
+                if n == 0 {
+                    break;
+                }
+                if proc
+                    .address_space
+                    .lock()
+                    .copy_to_user(buf_va + done, &tmp[..n])
+                    .is_err()
+                {
+                    return EFAULT;
+                }
+                done += n;
+                if n < want {
+                    break;
+                }
+            }
+            done as i64
         }
         Resource::Console => {
             // Validate target buffer before blocking or popping any bytes.
@@ -256,6 +352,75 @@ fn sys_read(handle: u64, offset: usize, buf_va: usize, len: usize) -> i64 {
     }
 }
 
+/// `pwrite(file_handle, offset, buf, len) -> bytes_written | -errno`
+///
+/// Writes `len` bytes from `buf` to a `Resource::File` starting at `offset`
+/// (extending the file if needed). Requires `Rights::WRITE`. Validates the
+/// entire user buffer up front and copies in 512-byte chunks so `address_space`
+/// and filesystem locks are never nested.
+fn sys_pwrite(handle: u64, offset: usize, buf_va: usize, len: usize) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+
+    let Resource::File(file) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::WRITE) {
+        return EPERM;
+    }
+    if len > MAX_IO_LEN {
+        return EINVAL;
+    }
+
+    if proc
+        .address_space
+        .lock()
+        .validate_user_range(buf_va, len, false)
+        .is_err()
+    {
+        return EFAULT;
+    }
+    if len == 0 {
+        return 0;
+    }
+
+    let mut tmp = [0u8; 512];
+    let mut done = 0usize;
+    while done < len {
+        let chunk = (len - done).min(tmp.len());
+        let Some(off) = offset.checked_add(done) else {
+            return EINVAL;
+        };
+        if proc
+            .address_space
+            .lock()
+            .copy_from_user(buf_va + done, &mut tmp[..chunk])
+            .is_err()
+        {
+            return EFAULT;
+        }
+        match file.write_at(off, &tmp[..chunk]) {
+            Ok(n) => {
+                done += n;
+                if n < chunk {
+                    break;
+                }
+            }
+            Err(err) => return if done > 0 { done as i64 } else { fs_err(err) },
+        }
+    }
+    done as i64
+}
+
 /// One delegated capability entry passed from EL0 to `SYS_SPAWN`.
 /// Layout: `[child_slot: u32, parent_handle: u32, rights_mask: u32]` (12 bytes).
 const CAP_SPEC_SIZE: usize = 12;
@@ -274,7 +439,7 @@ fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
     }
     let proc = sched::current_process().expect("SVC from kernel thread");
 
-    let (name, wasm_bytes) = {
+    let file = {
         let Ok(idx) = usize::try_from(file_handle) else {
             return EBADF;
         };
@@ -285,7 +450,7 @@ fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
             return EPERM;
         }
         match cap.resource {
-            Resource::File { name, data } => (name, data),
+            Resource::File(file) => file,
             _ => return EPERM,
         }
     };
@@ -340,6 +505,12 @@ fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
         }
     }
 
+    let wasm_bytes = match file.read_all(MAX_WASM_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => return fs_err(err),
+    };
+    let name = file.name();
+
     // Reserve a slot for the child's wait handle before spawning so a full
     // table returns EMFILE without creating an orphan process.
     let Some(proc_handle) = proc.caps.lock().insert_free(Capability {
@@ -349,7 +520,7 @@ fn sys_spawn(file_handle: u64, specs_va: usize, cap_count: usize) -> i64 {
         return EMFILE;
     };
 
-    let Ok(child_pid) = process::spawn_wasm(name, wasm_bytes, child_caps) else {
+    let Ok(child_pid) = process::spawn_wasm(name, &wasm_bytes, child_caps) else {
         proc.caps.lock().remove(proc_handle);
         return ENOMEM;
     };
@@ -390,8 +561,6 @@ fn sys_wait(proc_handle: u64) -> i64 {
         pid
     };
 
-    // Drop the Arc<Process> before blocking? Not needed since `wait` returns,
-    // and no locks are held here.
     match process::try_wait(child_pid) {
         Ok(ExitStatus::Exited(code)) => code & 0xff,
         Ok(ExitStatus::Killed { esr, .. }) => 256 + (((esr >> 26) & 0x3f) as i64),
@@ -439,14 +608,20 @@ fn sys_readdir(dir_handle: u64, index: u64, buf_va: usize, len: usize) -> i64 {
         return EPERM;
     }
 
-    let Some(entry) = usize::try_from(index).ok().and_then(|i| dir.entries.get(i)) else {
+    let Ok(idx) = usize::try_from(index) else {
         return 0;
     };
-    let (kind, size) = match entry {
-        Entry::File(f) => (DIRENT_FILE, f.data.len()),
-        Entry::Directory(d) => (DIRENT_DIR, d.entries.len()),
+    let entry = match dir.readdir(idx) {
+        Ok(Some(e)) => e,
+        Ok(None) => return 0,
+        Err(err) => return fs_err(err),
     };
-    let name = entry.name().as_bytes();
+
+    let kind = match entry.kind {
+        NodeKind::File => DIRENT_FILE,
+        NodeKind::Directory => DIRENT_DIR,
+    };
+    let name = entry.name.as_bytes();
     let record_len = DIRENT_HEADER_LEN + name.len();
     if record_len > len || record_len > MAX_IO_LEN {
         return EINVAL;
@@ -454,7 +629,7 @@ fn sys_readdir(dir_handle: u64, index: u64, buf_va: usize, len: usize) -> i64 {
 
     let mut header = [0u8; DIRENT_HEADER_LEN];
     header[..4].copy_from_slice(&kind.to_le_bytes());
-    header[4..].copy_from_slice(&u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes());
+    header[4..].copy_from_slice(&entry.size.to_le_bytes());
 
     let space = proc.address_space.lock();
     if space.copy_to_user(buf_va, &header).is_err()
@@ -503,35 +678,30 @@ fn sys_open(dir_handle: u64, name_va: usize, name_len: usize, rights: u64) -> i6
         return EPERM;
     }
 
-    if name_len > MAX_NAME_LEN {
-        return EINVAL;
-    }
-    if name_len == 0 {
-        return ENOENT;
-    }
     let mut name_buf = [0u8; MAX_NAME_LEN];
-    if proc
-        .address_space
-        .lock()
-        .copy_from_user(name_va, &mut name_buf[..name_len])
-        .is_err()
-    {
-        return EFAULT;
-    }
-    // Every entry name is a `&str`, so bytes that are not UTF-8 match nothing.
-    let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) else {
-        return ENOENT;
-    };
-    let Some(entry) = dir.find(name) else {
-        return ENOENT;
+    let name = match copy_name_from_user(&proc, name_va, name_len, &mut name_buf, ENOENT) {
+        Ok(name) => name,
+        Err(errno) => return errno,
     };
 
-    let resource = match entry {
-        Entry::File(f) => Resource::File {
-            name: f.name,
-            data: f.data,
-        },
-        Entry::Directory(d) => Resource::Directory(d),
+    let node = match dir.open(name) {
+        Ok(n) => n,
+        Err(err) => return fs_err(err),
+    };
+
+    let resource = match node {
+        Node::File(f) => {
+            if wanted.contains(Rights::WRITE) && !f.writable() {
+                return EROFS;
+            }
+            Resource::File(f)
+        }
+        Node::Directory(d) => {
+            if wanted.contains(Rights::WRITE) && !d.writable() {
+                return EROFS;
+            }
+            Resource::Directory(d)
+        }
     };
     match proc.caps.lock().insert_free(Capability {
         resource,
@@ -539,6 +709,165 @@ fn sys_open(dir_handle: u64, name_va: usize, name_len: usize, rights: u64) -> i6
     }) {
         Some(handle) => handle as i64,
         None => EMFILE,
+    }
+}
+
+/// `create(dir_handle, name, name_len, rights) -> file_handle | -errno`
+///
+/// Creates a new empty regular file `name` inside `dir_handle` and returns a
+/// capability handle to it with `rights`. Requires `Resource::Directory` with
+/// `Rights::WRITE` and `dir.rights.contains(rights)`. Fails with `EEXIST` if an
+/// entry with that name already exists, `EROFS` on read-only directories, and
+/// `EINVAL` if `name` is invalid for the underlying filesystem (e.g. non-8.3 on FAT).
+fn sys_create(dir_handle: u64, name_va: usize, name_len: usize, rights: u64) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(dir_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::Directory(dir) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::WRITE) {
+        return EPERM;
+    }
+    let Ok(rights) = u32::try_from(rights) else {
+        return EPERM;
+    };
+    let wanted = Rights::from_bits(rights);
+    if !cap.rights.contains(wanted) {
+        return EPERM;
+    }
+
+    let mut name_buf = [0u8; MAX_NAME_LEN];
+    let name = match copy_name_from_user(&proc, name_va, name_len, &mut name_buf, EINVAL) {
+        Ok(name) => name,
+        Err(errno) => return errno,
+    };
+
+    // Reserve a free capability slot first? No: if create succeeds and table is
+    // full we could unlink, or check capacity first under lock. Checking slot
+    // availability by reserving a placeholder isn't needed if we check and rollback.
+    let file = match dir.create_file(name) {
+        Ok(f) => f,
+        Err(err) => return fs_err(err),
+    };
+
+    match proc.caps.lock().insert_free(Capability {
+        resource: Resource::File(file),
+        rights: wanted,
+    }) {
+        Some(handle) => handle as i64,
+        None => {
+            let _ = dir.remove(name);
+            EMFILE
+        }
+    }
+}
+
+/// `mkdir(dir_handle, name, name_len) -> 0 | -errno`
+///
+/// Creates a new empty subdirectory `name` inside `dir_handle`. Requires
+/// `Resource::Directory` with `Rights::WRITE`.
+fn sys_mkdir(dir_handle: u64, name_va: usize, name_len: usize) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(dir_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::Directory(dir) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::WRITE) {
+        return EPERM;
+    }
+
+    let mut name_buf = [0u8; MAX_NAME_LEN];
+    let name = match copy_name_from_user(&proc, name_va, name_len, &mut name_buf, EINVAL) {
+        Ok(name) => name,
+        Err(errno) => return errno,
+    };
+
+    match dir.create_dir(name) {
+        Ok(()) => 0,
+        Err(err) => fs_err(err),
+    }
+}
+
+/// `unlink(dir_handle, name, name_len) -> 0 | -errno`
+///
+/// Removes a file or empty subdirectory `name` inside `dir_handle`. Requires
+/// `Resource::Directory` with `Rights::WRITE`.
+fn sys_unlink(dir_handle: u64, name_va: usize, name_len: usize) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(dir_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::Directory(dir) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::WRITE) {
+        return EPERM;
+    }
+
+    let mut name_buf = [0u8; MAX_NAME_LEN];
+    let name = match copy_name_from_user(&proc, name_va, name_len, &mut name_buf, EINVAL) {
+        Ok(name) => name,
+        Err(errno) => return errno,
+    };
+
+    match dir.remove(name) {
+        Ok(()) => 0,
+        Err(err) => fs_err(err),
+    }
+}
+
+/// `truncate(file_handle, new_size) -> 0 | -errno`
+///
+/// Resizes a `Resource::File` to `new_size` bytes. Requires `Rights::WRITE`.
+fn sys_truncate(file_handle: u64, new_size: u64) -> i64 {
+    let proc = sched::current_process().expect("SVC from kernel thread");
+
+    let cap = {
+        let Ok(idx) = usize::try_from(file_handle) else {
+            return EBADF;
+        };
+        match proc.caps.lock().get(idx) {
+            Some(c) => c,
+            None => return EBADF,
+        }
+    };
+    let Resource::File(file) = cap.resource else {
+        return EPERM;
+    };
+    if !cap.rights.contains(Rights::WRITE) {
+        return EPERM;
+    }
+    let Ok(size_u32) = u32::try_from(new_size) else {
+        return EINVAL;
+    };
+    match file.truncate(size_u32) {
+        Ok(()) => 0,
+        Err(err) => fs_err(err),
     }
 }
 

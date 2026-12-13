@@ -1,5 +1,83 @@
 # basekernel log
 
+## 2026-12-13 — Read-write FAT16/FAT32 adapter and VFS integration
+
+**Result.** Added a zero-dependency, read-write FAT16/FAT32 filesystem adapter
+(8.3 short names) behind a storage-agnostic `BlockDevice` trait, backed by a
+sparse `RamDisk` and wired into the kernel's VFS, capability table, EL0 WASM
+runtime/SDK, and interactive shell. The shipping kernel mounts a 4 MiB FAT16
+RAM disk at `/disk` alongside the read-only built-in files (`sh.wasm`,
+`hello.wasm`, `readme.txt`). All 45 checks in `scripts/test.sh` pass with zero
+warnings in both shipping and `--features selftest` builds.
+
+How the pieces fit:
+
+- **Block layer (`src/fs/block.rs`)**: `BlockDevice` trait (512-byte sectors:
+  `sector_size`, `sector_count`, `read_sector`, `write_sector`, `flush`) and
+  `RamDisk`, backed by a sparse `BTreeMap<u64, Box<[u8; 512]>>`. Unwritten
+  sectors read as zeroes and allocate nothing; writing all zeroes frees the
+  slot. That lets spec-compliant FAT16 (>= 4085 clusters, >= 2 MiB) and FAT32
+  (>= 65 525 clusters, >= 32 MiB) volumes run inside the 4 MiB kernel heap
+  using only a few KiB until written. A future `virtio-blk` driver just
+  implements `BlockDevice`.
+- **FAT16/FAT32 adapter (`src/fs/fat.rs`)**:
+  - Auto-detects FAT16 vs FAT32 strictly from `CountOfClusters` per Microsoft's
+    `fatgen103` spec (rejecting FAT12 and malformed BPBs), and falls back to
+    scanning an MBR partition table at LBA 0 if sector 0 is not itself a BPB.
+  - 8.3 short-name encoder/decoder with case-insensitive lookup and `DIR_NTRes`
+    case-preservation flags (`0x08` lower base, `0x10` lower ext); skips `.`,
+    `..`, volume labels, and LFN entries when listing so subtree confinement
+    holds.
+  - Full read-write support: cluster allocation/freeing with cycle guards,
+    dual-FAT mirror sync (preserving FAT32's reserved top 4 bits), zeroed new
+    clusters and sparse write-past-EOF gap zeroing, shrink/grow/zero truncate,
+    nested subdirectories with `.`/`..` initialization and multi-sector
+    directory growth, non-empty `rmdir` refusal, and stale handle validation
+    after unlink/slot reuse.
+  - In-kernel `format_fat` for both FAT16 and FAT32 (with FAT32 backup boot
+    sector and FSInfo).
+- **VFS, capabilities, and syscalls (`src/fs/mod.rs`, `src/process/mod.rs`,
+  `src/syscall/mod.rs`)**:
+  - Unified `FileNode` and `DirNode` traits implemented by `StaticFile`/`StaticDir`,
+    `FatFile`/`FatDir`, and `MountDir` (combining the read-only `ROOT_DIRECTORY`
+    with the writable FAT16 mount at `/disk`). `fs::root()` formats `/disk`
+    lazily so early boot heap tests (`m4-vec`) see an untouched single-block heap.
+  - `Resource::File(Arc<dyn FileNode>)` and `Resource::Directory(Arc<dyn DirNode>)`;
+    `SYS_READ` and `SYS_PWRITE` copy in 512-byte chunks so `address_space` and
+    filesystem locks are never nested.
+  - Added 5 syscalls (all <= 4 args, reusing `raw_syscall4`): `SYS_PWRITE` (13),
+    `SYS_CREATE` (14), `SYS_MKDIR` (15), `SYS_UNLINK` (16), `SYS_TRUNCATE` (17).
+    Capability attenuation is enforced end-to-end (`EPERM` without `Rights::WRITE`;
+    `EROFS` when a writable cap targets a read-only static node).
+- **EL0 WASM runtime, SDK, and shell (`user/wasmrt/`, `user/apps/sdk.rs`,
+  `user/apps/sh.rs`)**:
+  - Bridged the 5 new host imports in `wasmrt` (keeping `HostFn::Write = 0` so
+    `wasmrt_data.bin` remains 0 bytes).
+  - Added `io::Write`, `OpenOptions::{create, create_new, truncate}`,
+    `File::{create, write_at, set_len}`, `Dir::{create_file, create_dir, remove, write}`,
+    and top-level `fs::{write, create_dir, remove}` to `sdk.rs`.
+  - Extended `sh.wasm` with `ls [path]`, `cat <path>`, `write <path> <text...>`,
+    `mkdir <path>`, and `rm <path>`.
+- **Console burst fix (`src/console.rs`)**: found while running `ship-fat`
+  (a 148-byte command script pasted in one burst): `handle_receive_interrupt`
+  drained the whole UART FIFO while only keeping 32 bytes in its stack array,
+  silently dropping the rest after echoing them. Draining in 32-byte chunks into
+  a 512-byte `INPUT_BUFFER` (still without nesting `CONSOLE` and `INPUT_BUFFER`)
+  fixed it.
+
+**New checks** in `scripts/test.sh` (45 total):
+- `m7-fat-kernel`: exercises FAT16 (1 and 2 sectors/cluster), FAT32 (1
+  sector/cluster), multi-cluster reads/writes, truncate, sparse gap zeroing,
+  nested dirs + multi-sector growth, stale handles, MBR partition detection,
+  FAT12 rejection, read-only mode, FAT mirror parity, zero cluster leaks, and
+  zero heap leaks.
+- `m7-wasm-fat` (`user/tests/fat_test.rs`): exercises all read-write syscalls
+  from EL0, spawning a `.wasm` binary stored on FAT (`hello.was`), read-only
+  capability attenuation (`EPERM`), static root refusal (`EROFS`), and zero
+  frame/heap leaks.
+- `ship-fat`: boots the shipping kernel and interactively runs `mkdir`, `write`,
+  `ls`, `cat`, read-only refusal on `/`, and `rm` against `/disk`.
+
 ## 2026-12-13 — Tests out of the shipping kernel
 
 **The problem.** Every build was the test build. On a normal `cargo run`,
