@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(dead_code)]
 
-include!("sdk.rs");
+include!("../apps/sdk.rs");
 
 const PARENT_SECRET_SLOT: u32 = 3;
 

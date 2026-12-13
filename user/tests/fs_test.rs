@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(dead_code)]
 
-include!("sdk.rs");
+include!("../apps/sdk.rs");
 
 use fs::{Dir, File, OpenOptions};
 use io::{ErrorKind, Read, Seek, SeekFrom};

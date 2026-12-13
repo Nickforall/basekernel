@@ -5,12 +5,8 @@ use crate::mm::phys_to_virt;
 use crate::platform::{UART0_BASE, UART0_CLOCK_HZ};
 use crate::sync::SpinLock;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 const BAUD: u32 = 115_200;
-
-/// Set when Enter arrives. Lets test=echo stop after one line.
-static ENTER_PRESSED: AtomicBool = AtomicBool::new(false);
 
 static CONSOLE: SpinLock<Pl011> = SpinLock::new(
     // SAFETY: UART0_BASE is the PL011 on QEMU virt. Both boot.S's tables and
@@ -57,7 +53,6 @@ pub fn handle_receive_interrupt() {
                 // write_str turns into "\r\n".
                 b'\r' => {
                     let _ = uart.write_str("\n");
-                    ENTER_PRESSED.store(true, Ordering::Relaxed);
                 }
                 // Backspace sends DEL (0x7f). Step back, blank the character,
                 // and step back again.
@@ -84,11 +79,6 @@ pub fn handle_receive_interrupt() {
             input.head = next_head;
         }
     }
-}
-
-/// Whether Enter was pressed since the last call.
-pub fn take_enter_pressed() -> bool {
-    ENTER_PRESSED.swap(false, Ordering::Relaxed)
 }
 
 /// A writer to UART0 that does not take the console lock.

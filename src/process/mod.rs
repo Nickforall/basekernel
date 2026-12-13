@@ -24,9 +24,11 @@ use crate::mm::paging::{
 };
 use crate::mm::{PAGE_SIZE, phys_to_virt};
 use crate::platform::{
-    USER_ADDR_LIMIT, USER_CODE_BASE, USER_DATA_BASE, USER_STACK_PAGES, USER_STACK_TOP,
-    USER_WASM_BASE, USER_WASM_MEM_BASE, USER_WASM_STACK_PAGES,
+    USER_ADDR_LIMIT, USER_STACK_TOP, USER_WASM_BASE, USER_WASM_MEM_BASE, USER_WASM_STACK_PAGES,
 };
+// The layout of the M6 assembly test programs, which only `spawn` uses.
+#[cfg(feature = "selftest")]
+use crate::platform::{USER_CODE_BASE, USER_DATA_BASE, USER_STACK_PAGES};
 use crate::sched::{self, thread::ThreadId};
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
@@ -146,6 +148,7 @@ impl CapabilityTable {
     }
 
     /// A table granting only write access to the console on `CAP_CONSOLE_OUT`.
+    #[cfg(feature = "selftest")]
     pub fn with_console_write() -> Self {
         let mut table = Self::empty();
         table.insert_at(
@@ -307,6 +310,7 @@ impl AddressSpace {
 
     /// Copies `bytes` into freshly allocated zeroed frames, syncs D/I-caches,
     /// and maps them at `base_va` as `USER_TEXT` (`r-x`, `PXN=1`, `nG=1`).
+    #[cfg(feature = "selftest")]
     pub fn map_code(&mut self, base_va: usize, bytes: &[u8]) -> Result<(), &'static str> {
         assert!(
             base_va.is_multiple_of(PAGE_SIZE),
@@ -829,6 +833,7 @@ pub fn spawn_wasm(
 /// `data_pages` zeroed read-write pages at `USER_DATA_BASE`, a 16 KiB stack
 /// above an unmapped guard page at `USER_STACK_TOP`, capability table `caps`,
 /// and initial `x0 = arg0`.
+#[cfg(feature = "selftest")]
 pub fn spawn(
     name: &'static str,
     code: &[u8],
@@ -918,6 +923,7 @@ fn orphan(pid: Pid) {
 
 /// How many process records exist: running processes, plus exited ones
 /// that their parent has yet to wait for.
+#[cfg(feature = "selftest")]
 pub fn record_count() -> usize {
     PROCESSES.lock().len()
 }

@@ -1,15 +1,21 @@
 //! Read-only in-memory file system built into the kernel image.
 //!
 //! A tree of entries rooted at `ROOT_DIRECTORY`, built at compile time with no
-//! heap. It holds the compiled `.wasm` userland applications (built from
-//! `user/apps/` by `build.rs`) alongside plain data files used for testing
-//! capability-scoped file access. Processes never access this tree directly:
-//! the kernel grants explicit `Resource::File` capabilities.
+//! heap. It holds the shipped `.wasm` applications (built from `user/apps/` by
+//! `build.rs`) and a readme. Processes never access this tree directly: the
+//! kernel grants explicit `Resource::File` and `Resource::Directory`
+//! capabilities.
 
 /// One entry in a directory: either a file or another directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
     File(FileEntry),
+    // SYS_READDIR and SYS_OPEN handle directories, and the tests build trees
+    // with some, but nothing that ships has one yet.
+    #[cfg_attr(
+        not(feature = "selftest"),
+        expect(dead_code, reason = "the shipped tree has no subdirectories yet")
+    )]
     Directory(DirectoryEntry),
 }
 
@@ -43,60 +49,20 @@ impl DirectoryEntry {
     }
 }
 
+/// What ships. Test apps and test data live in `selftest::fixtures`, which a
+/// shipping build does not contain, so EL0 never sees them here.
 static FILES: &[Entry] = &[
-    Entry::File(FileEntry {
-        name: "hello.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/hello.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "compute.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/compute.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "reader.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/reader.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "spawner.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/spawner.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "child.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/child.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "oob.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/oob.wasm")),
-    }),
     Entry::File(FileEntry {
         name: "sh.wasm",
         data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/sh.wasm")),
     }),
     Entry::File(FileEntry {
-        name: "delegator.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/delegator.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "hog.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/hog.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "storm.wasm",
-        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/storm.wasm")),
-    }),
-    Entry::File(FileEntry {
-        name: "bad.wasm",
-        // Deliberately truncated/corrupt WASM binary to verify EL0 rejects
-        // malformed modules cleanly without touching EL1.
-        data: b"\0asm\x01\x00\x00\x00\x01\xff\xff\xff",
+        name: "hello.wasm",
+        data: include_bytes!(concat!(env!("OUT_DIR"), "/apps/hello.wasm")),
     }),
     Entry::File(FileEntry {
         name: "readme.txt",
         data: b"basekernel: capability-isolated WASM userland\n",
-    }),
-    Entry::File(FileEntry {
-        name: "secret.txt",
-        data: b"TOP-SECRET-TOKEN\n",
     }),
 ];
 

@@ -13,7 +13,7 @@ use crate::fs::Entry;
 use crate::process::{self, Capability, CapabilityTable, ExitStatus, MAX_CAPS, Resource, Rights};
 use crate::sched;
 
-// Syscall numbers. Passed to src/user/programs.S and mirrored in user/wasmrt.
+// Syscall numbers. Passed to src/selftest/programs.S and mirrored in user/wasmrt.
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_YIELD: u64 = 2;

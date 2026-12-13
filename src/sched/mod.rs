@@ -130,6 +130,7 @@ pub fn init() {
 /// Starts a new kernel thread running `f`. It runs once the scheduler gets to
 /// it; when `f` returns, the thread exits. Panics if the heap has no room
 /// for its stack: only the kernel makes kernel threads.
+#[cfg(feature = "selftest")]
 pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, f: F) -> ThreadId {
     let thread = new_thread(name, Start::Kernel(Box::new(f)), None, usize::MAX)
         .expect("making a kernel thread");
@@ -162,6 +163,7 @@ pub fn spawn_user(
 
 /// How many thread records exist now, including exited ones whose stacks
 /// are not freed yet.
+#[cfg(feature = "selftest")]
 pub fn thread_count() -> usize {
     THREADS.load(Ordering::Relaxed)
 }
@@ -311,6 +313,7 @@ pub fn join(id: ThreadId) {
 
 /// How many times the scheduler has switched threads, and how many of those
 /// switches were preemptions.
+#[cfg(feature = "selftest")]
 pub fn stats() -> (u64, u64) {
     let s = SCHEDULER.lock();
     (s.switches, s.preemptions)

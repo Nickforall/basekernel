@@ -2,13 +2,18 @@
 # Headless boot tests. Each check boots the kernel in QEMU with a time limit,
 # captures the serial output, and checks it. Exits non-zero if any check fails.
 #
+# Two kernels are built. The test kernel (`--features selftest`) runs the
+# boot-time test named by `-append test=NAME`; most checks boot it. The
+# shipping kernel (plain `cargo build`, what `cargo run` boots) must hold no
+# test code or test files; the checks at the end make sure of that.
+#
 # Usage: scripts/test.sh
-# Output of each boot is kept in target/test-output/ for inspection.
+# Output of each boot, and both kernels, are kept in target/test-output/.
 
 set -u
 cd "$(dirname "$0")/.."
 
-KERNEL=target/aarch64-unknown-none-softfloat/debug/basekernel
+BUILT=target/aarch64-unknown-none-softfloat/debug/basekernel
 # -d guest_errors makes QEMU report things the kernel did that real hardware
 # would not accept, such as writing to a disabled UART. Any report fails the
 # check.
@@ -16,16 +21,22 @@ QEMU_ARGS=(-cpu cortex-a72 -m 128M -nographic -semihosting -d guest_errors)
 LIMIT=10      # seconds before a boot counts as hung
 TIMED_OUT=124 # exit code of `timeout` when it had to stop QEMU
 OUT=target/test-output
+TEST_KERNEL=$OUT/basekernel-selftest
+SHIPPING_KERNEL=$OUT/basekernel-shipping
 
 command -v qemu-system-aarch64 >/dev/null || { echo "need QEMU: brew install qemu"; exit 2; }
 command -v timeout >/dev/null || { echo "need GNU timeout: brew install coreutils"; exit 2; }
 
-cargo build --quiet || exit 1
 mkdir -p "$OUT"
+# Cargo builds both into the same file, so each is copied out. The shipping
+# kernel goes second so it is the one left there for `cargo run` and lldb.
+{ cargo build --quiet --features selftest && cp "$BUILT" "$TEST_KERNEL"; } || exit 1
+{ cargo build --quiet && cp "$BUILT" "$SHIPPING_KERNEL"; } || exit 1
+KERNEL=$TEST_KERNEL # the kernel run_qemu boots
 failures=0
 
 # run_qemu NAME MACHINE [EXTRA QEMU ARGS...]
-#   Boots the kernel on `-M MACHINE` for at most $LIMIT seconds, with the
+#   Boots $KERNEL on `-M MACHINE` for at most $LIMIT seconds, with the
 #   serial console reading this function's stdin. Serial output goes to
 #   $OUT/NAME.serial and QEMU's own messages to $OUT/NAME.stderr.
 #   Sets STATUS to QEMU's exit code (124 if the limit stopped it), SERIAL to
@@ -62,7 +73,9 @@ boot_typing() {
 pass() { echo "PASS  $1"; }
 fail() {
     echo "FAIL  $1: $2"
-    echo "      see $OUT/$1.serial and $OUT/$1.stderr"
+    if [ -e "$OUT/$1.serial" ]; then
+        echo "      see $OUT/$1.serial and $OUT/$1.stderr"
+    fi
     failures=$((failures + 1))
 }
 
@@ -108,14 +121,14 @@ expect m1-smp 0 'Hello from EL1'
 
 # A panic prints its message with the right file, line and column, then exits
 # with status 101. The expected location is read from the source.
-src=$(grep -n 'deliberate panic requested by test=panic' src/selftest.rs | head -1)
+src=$(grep -n 'deliberate panic requested by test=panic' src/selftest/mod.rs | head -1)
 line=${src%%:*}
 text=${src#*:}
 before=${text%%panic!*}
 column=$((${#before} + 1))
 boot m1-panic virt -append test=panic
 expect m1-panic 101 \
-    "PANIC at src/selftest\.rs:$line:$column: deliberate panic requested by test=panic"
+    "PANIC at src/selftest/mod\.rs:$line:$column: deliberate panic requested by test=panic"
 
 # --- M2: exceptions -----------------------------------------------------------
 
@@ -136,8 +149,8 @@ for entry in el1 el2; do
     [ "$entry" = el2 ] && machine=virt,virtualization=on
 
     # BRK is reported with its class and immediate, the dump shows the values
-    # selftest.rs put in x0, x9, x20 and x28, and execution resumes after the
-    # BRK with those registers unchanged (selftest.rs asserts that part).
+    # src/selftest/ put in x0, x9, x20 and x28, and execution resumes after the
+    # BRK with those registers unchanged (the kernel asserts that part).
     boot "m2-brk-$entry" "$machine" -append test=brk
     expect "m2-brk-$entry" 0 \
         'EXCEPTION: synchronous from EL1 using SP_EL1' \
@@ -401,6 +414,51 @@ expect m7-wasm-shell 0 \
     'basekernel WASM shell' \
     'pong' \
     'test=shell: sh\.wasm exited cleanly'
+
+# --- The shipping kernel -------------------------------------------------------
+# What `cargo build` and `cargo run` make. Tests, test apps and test data are
+# compiled only into the test kernel, and none of them may reach this one.
+
+# Test code leaves markers in a debug build: the selftest module's name (in
+# its symbols and panic locations) and the names of the test files, which
+# are the test apps in user/tests/ and the data files in fixtures.rs. Each
+# marker must be in the test kernel, which shows the search would find it,
+# and must not be in the shipping kernel.
+markers=(selftest)
+for src in user/tests/*.rs; do
+    markers+=("$(basename "$src" .rs).wasm")
+done
+while read -r name; do
+    markers+=("$name")
+done < <(sed -n 's/^ *name: "\([^"]*\.[^"]*\)",$/\1/p' src/selftest/fixtures.rs)
+unseen=() leaked=()
+for marker in "${markers[@]}"; do
+    grep -qaF -- "$marker" "$TEST_KERNEL" || unseen+=("$marker")
+    grep -qaF -- "$marker" "$SHIPPING_KERNEL" && leaked+=("$marker")
+done
+if [ ${#unseen[@]} -ne 0 ]; then
+    fail ship-no-tests "not found in the test kernel either, so not a marker: ${unseen[*]}"
+elif [ ${#leaked[@]} -ne 0 ]; then
+    fail ship-no-tests "test code or files in $SHIPPING_KERNEL: ${leaked[*]}"
+else
+    pass ship-no-tests
+fi
+
+# The shipping kernel ignores a test request (test=panic would end QEMU with
+# 101) and starts the shell. The shell's root directory holds exactly the
+# shipped files, sorted here: `ls` prints one name per line, and those are
+# the only output lines that look like file names.
+SHIPPED="hello.wasm readme.txt sh.wasm"
+KERNEL=$SHIPPING_KERNEL
+boot_typing ship-shell virt 'ls\rexit\r' -append test=panic
+expect ship-shell 0 'basekernel WASM shell' '(basekernel> )?bye'
+listed=$(grep -xE '[^ :]+\.[A-Za-z0-9]+/?' <<<"$SERIAL" | sort | xargs)
+if [ "$listed" = "$SHIPPED" ]; then
+    pass ship-ls
+else
+    fail ship-ls "ls listed '${listed}', expected '$SHIPPED' (see $OUT/ship-shell.serial)"
+fi
+KERNEL=$TEST_KERNEL
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed"

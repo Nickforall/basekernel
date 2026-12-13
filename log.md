@@ -1,5 +1,73 @@
 # basekernel log
 
+## 2026-12-13 — Tests out of the shipping kernel
+
+**The problem.** Every build was the test build. On a normal `cargo run`,
+the shell's `ls` listed `oob.wasm`, `bad.wasm`, `storm.wasm`, `hog.wasm`,
+`secret.txt` and five more test files next to `sh.wasm`, and `run` could start
+them. The kernel image held all of `selftest.rs`, the M6 assembly test
+programs (`src/user/`) and `fs_test.wasm`. `-append test=panic` on a normal
+boot panicked it. Some test hooks also sat on shipping paths, such as the
+`ENTER_PRESSED` flag that the UART interrupt handler set for `test=echo`.
+
+**The fix: a `selftest` cargo feature.** It is a feature, not a crate, so the
+no-dependencies rule holds. `cargo build`/`cargo run` make the shipping
+kernel; `--features selftest` makes the test kernel, which still serves every
+test through `-append test=NAME`. That keeps the reason behind the old
+"no feature flags" decision (no rebuild per test), so PLAN.md's row changed
+rather than the mechanism.
+
+- Test code moved under one gated module: `src/selftest/mod.rs` (was
+  `selftest.rs`), `programs.rs` + `programs.S` (were `src/user/`), and the
+  new `fixtures.rs`, the test apps and test data. Fixtures form their own
+  directory, so even in the test kernel the shell's root holds only what
+  ships.
+- Test apps moved to `user/tests/` (they include `../apps/sdk.rs`). build.rs
+  builds them only when `CARGO_FEATURE_SELFTEST` is set. Cargo gives each
+  feature set its own `OUT_DIR` and caches both, so switching costs nothing.
+- The shipping root is `sh.wasm`, `hello.wasm` and `readme.txt`. `readme.txt`
+  began as a test file, but it describes the system, and `cat` (M7b) will
+  want something to read. `wasm_caps` still reads it through `fs::find`.
+- The shipping build's dead-code warnings listed every test-only item. Each
+  got `#[cfg(feature = "selftest")]`: `semihosting::command_line`,
+  `timer::tick_counter`, `heap::stats`, `sched::{spawn, thread_count, stats}`,
+  `process::{spawn, record_count}`, `CapabilityTable::with_console_write`,
+  `AddressSpace::map_code`, and the M6 layout and fault-test constants in
+  platform.rs. Two exceptions:
+  - `ENTER_PRESSED` is gone. `test=echo` now reads the console input queue
+    until `\r`, so the IRQ handler has no test state left in it.
+  - `fs::Entry::Directory` is real FS format that the syscalls handle, and the
+    shipped tree just has no subdirectory yet. It gets
+    `expect(dead_code)` in the shipping build only, so adding a shipped
+    directory turns that into a warning to remove it.
+- `main_loop` (only `test=uptime` called it since the shell took over
+  `kmain`) became `selftest::uptime`.
+
+**New checks** in `scripts/test.sh`, which now builds both kernels and keeps
+copies in `target/test-output/` (the shipping one is built second, so
+`target/.../debug/basekernel` stays the shipping kernel for `cargo run` and
+lldb):
+
+- `ship-no-tests`: the shipping ELF contains none of the markers `selftest`
+  (module paths in symbols and panic locations), the name of each
+  `user/tests/*.rs` app, or the data file names in `fixtures.rs`. Each marker
+  must also be found in the test kernel, otherwise the search proves nothing.
+- `ship-shell`: booted with `-append test=panic`, the shipping kernel ignores
+  it, starts the shell, and exits 0 after `exit`.
+- `ship-ls`: the shell's `ls` lists exactly `hello.wasm readme.txt sh.wasm`.
+  Adding a shipped file means changing this list on purpose.
+
+**Checked that the checks fail.** With `secret.txt` added back to
+`fs/mod.rs`, `ship-no-tests` and `ship-ls` both fail and name it. With the
+`cfg` removed from `mod selftest`, the shipping build fails to compile (82
+errors: the test apps are not built for it and the gated helpers are
+missing), which is the strongest guard of all. All 42 checks pass, and
+`cargo build` and `cargo clippy` are warning-free with and without the
+feature.
+
+**Running one test by hand** is now
+`cargo run --features selftest -- -append test=NAME`.
+
 ## 2026-12-10 — ELL-105: a thread limit, and orphans' records are reaped
 
 **The bug.** Every EL0 process has a kernel thread with a 16 KiB stack on

@@ -169,6 +169,7 @@ impl Heap {
     }
 
     /// Total free bytes, and the size of the largest free block.
+    #[cfg(feature = "selftest")]
     fn stats(&self) -> (usize, usize) {
         let (mut total, mut largest) = (0, 0);
         let mut block = self.head;
@@ -215,6 +216,7 @@ pub unsafe fn init(start: usize, size: usize) {
 }
 
 /// Total free bytes in the heap, and the size of the largest free block.
+#[cfg(feature = "selftest")]
 pub fn stats() -> (usize, usize) {
     HEAP.0.lock().stats()
 }

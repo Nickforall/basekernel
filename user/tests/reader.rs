@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(dead_code)]
 
-include!("sdk.rs");
+include!("../apps/sdk.rs");
 
 const CAP_FILE: u32 = 2;
 

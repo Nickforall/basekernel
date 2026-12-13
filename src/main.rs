@@ -23,10 +23,12 @@ mod mm;
 mod platform;
 mod process;
 mod sched;
+// The boot-time tests and everything only they use. Only the test kernel
+// (`--features selftest`, as scripts/test.sh builds it) has them.
+#[cfg(feature = "selftest")]
 mod selftest;
 mod sync;
 mod syscall;
-mod user;
 
 use arch::{daif, semihosting};
 use core::fmt::Write;
@@ -58,7 +60,9 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
         timer::TICK_HZ
     );
 
-    // Under scripts/test.sh: run the requested test, then end QEMU.
+    // In the test kernel, under scripts/test.sh: run the requested test, then
+    // end QEMU. The shipping kernel ignores the command line.
+    #[cfg(feature = "selftest")]
     if selftest::run_requested() {
         semihosting::exit(0);
     }
@@ -73,21 +77,6 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
     .expect("failed to spawn sh.wasm");
     let _ = process::wait(pid);
     semihosting::exit(0)
-}
-
-/// The kernel's main loop: sleeps until each new second of uptime starts,
-/// and prints it. With `Some(n)` it returns once the uptime reaches n
-/// seconds; with `None` it never returns.
-pub fn main_loop(stop_after_seconds: Option<u64>) {
-    let mut seconds = timer::ticks() / timer::TICK_HZ;
-    loop {
-        seconds += 1;
-        sched::sleep_until(seconds * timer::TICK_HZ);
-        println!("uptime {seconds}s");
-        if stop_after_seconds.is_some_and(|n| seconds >= n) {
-            return;
-        }
-    }
 }
 
 /// Prints the panic message with its source location, then ends QEMU with

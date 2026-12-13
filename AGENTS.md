@@ -36,10 +36,12 @@ cargo build
 cargo run                # boots QEMU; Ctrl-A X quits
 cargo run -- -s -S       # wait for lldb on port 1234
 scripts/test.sh          # headless boot; checks serial markers and exit code
+cargo run --features selftest -- -append test=brk   # one boot-time test by hand
 ```
 
 - Before calling work done, boot it in QEMU and look at the output. A clean compile says very little about a kernel.
 - Every milestone adds a check to `scripts/test.sh`. Tests end QEMU through semihosting exit so the script gets an exit code. Always run QEMU with a timeout in scripts, since a hung kernel never exits.
+- **Tests stay out of the shipping kernel.** `cargo build` makes the shipping kernel; `--features selftest` makes the test kernel. Test code goes in `src/selftest/`, test apps in `user/tests/`, and test files in `src/selftest/fixtures.rs`, never in `fs::ROOT_DIRECTORY`. A kernel item only a test uses (a counter, a stats getter, a hook) gets `#[cfg(feature = "selftest")]`; if the shipping build warns that something is unused, that is what the warning means. Both builds must be warning-free. `scripts/test.sh` checks that the shipping image holds no test code and that the shell lists only shipped files.
 - When behaviour is confusing, look before guessing: `-d int,cpu_reset` for exceptions, `cargo objdump -- -d` for the generated code, lldb for registers.
 
 ## Things that will bite
@@ -47,7 +49,7 @@ scripts/test.sh          # headless boot; checks serial markers and exit code
 - For an ELF kernel QEMU puts the device tree, always 1 MiB, at `0x4000_0000`, but only if it fits below the kernel. Otherwise it leaves it out without a message. So the kernel is loaded at `0x4010_0000`, not lower. `x0` does not hold the device tree address in this boot mode.
 - QEMU starts at EL1 by default and at EL2 with `-M virt,virtualization=on`. `_start` must handle both.
 - The kernel is linked in the upper half (`0xFFFF_0000_0000_0000` + physical) but starts at its physical address with the MMU off. Until boot.S jumps to `upper_half`, code may use only PC-relative addressing (ADR/ADRP), and no Rust may run: compiled Rust holds absolute upper-half addresses.
-- A debug build keeps Rust locals in stack slots, not in callee-saved registers. An assembly routine that fails to preserve x19–x29 (a context switch, a syscall path) can therefore pass every test written in Rust. Check registers from inline asm instead, as `selftest.rs` does.
+- A debug build keeps Rust locals in stack slots, not in callee-saved registers. An assembly routine that fails to preserve x19–x29 (a context switch, a syscall path) can therefore pass every test written in Rust. Check registers from inline asm instead, as `src/selftest/` does.
 - QEMU has no caches, does not raise TLB conflict aborts, and picks 4 KB for a reserved `TCR_EL1.TG1`. Missing cache maintenance, a skipped break-before-make step, or a wrong TG1 encoding all pass on QEMU. Follow the architecture's sequences anyway; the tests cannot catch these.
 - Without `-smp`, only one core exists. With `-smp` on QEMU `virt`, only core 0 enters `_start`. QEMU emulates PSCI firmware, so the secondary cores start powered off and stay off until core 0 calls PSCI `CPU_ON` (a `psci` node in the device tree says so). `_start` still parks any core whose MPIDR_EL1 affinity is not 0, for boot setups that start every core at the entry point, but QEMU never exercises that path.
 - Unaligned `sp` at EL1 raises an SP alignment fault. If the first Rust function crashes immediately, check the stack pointer first.

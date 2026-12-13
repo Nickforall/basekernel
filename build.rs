@@ -5,21 +5,27 @@
 //    `.rodata` and `.data`+`.bss` PT_LOAD segments into `$OUT_DIR` so the
 //    kernel needs zero ELF parsing at runtime.
 // 3. Compiles each Rust userland app in `user/apps/` to `wasm32-unknown-unknown`
-//    (`.wasm`) into `$OUT_DIR/apps/`.
+//    (`.wasm`) into `$OUT_DIR/apps/`. With the `selftest` feature, also the
+//    test apps in `user/tests/`, into `$OUT_DIR/tests/`. Without it they are
+//    not built at all, so the shipping kernel cannot include one.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const APPS: &[&str] = &[
-    "hello",
+/// Apps that ship in the root directory of the built-in file system
+/// (`src/fs/mod.rs`), from `user/apps/`.
+const APPS: &[&str] = &["sh", "hello"];
+
+/// Apps that only the boot-time tests run (`src/selftest/fixtures.rs`), from
+/// `user/tests/`. Built only with the `selftest` feature.
+const TEST_APPS: &[&str] = &[
     "compute",
     "reader",
     "spawner",
     "child",
     "oob",
-    "sh",
     "delegator",
     "hog",
     "storm",
@@ -35,7 +41,22 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     build_wasmrt(&rustc, &dir, &out_dir);
-    build_wasm_apps(&rustc, &dir, &out_dir);
+    // Every app includes the SDK.
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("user/apps/sdk.rs").display()
+    );
+    build_wasm_apps(&rustc, &dir.join("user/apps"), &out_dir.join("apps"), APPS);
+    // Cargo sets CARGO_FEATURE_<NAME> for each feature that is on, and runs
+    // this script again, into its own OUT_DIR, when the set changes.
+    if env::var_os("CARGO_FEATURE_SELFTEST").is_some() {
+        build_wasm_apps(
+            &rustc,
+            &dir.join("user/tests"),
+            &out_dir.join("tests"),
+            TEST_APPS,
+        );
+    }
 }
 
 fn build_wasmrt(rustc: &str, dir: &Path, out_dir: &Path) {
@@ -154,18 +175,13 @@ fn extract_wasmrt_segments(elf: &[u8], out_dir: &Path) {
     fs::write(out_dir.join("wasmrt_layout.rs"), layout).unwrap();
 }
 
-fn build_wasm_apps(rustc: &str, dir: &Path, out_dir: &Path) {
-    let apps_src = dir.join("user/apps");
-    let apps_out = out_dir.join("apps");
-    fs::create_dir_all(&apps_out).unwrap();
-    println!(
-        "cargo:rerun-if-changed={}",
-        apps_src.join("sdk.rs").display()
-    );
+/// Compiles `src_dir/NAME.rs` to `out_dir/NAME.wasm` for each name in `apps`.
+fn build_wasm_apps(rustc: &str, src_dir: &Path, out_dir: &Path, apps: &[&str]) {
+    fs::create_dir_all(out_dir).unwrap();
 
-    for &name in APPS {
-        let src = apps_src.join(format!("{name}.rs"));
-        let dst = apps_out.join(format!("{name}.wasm"));
+    for &name in apps {
+        let src = src_dir.join(format!("{name}.rs"));
+        let dst = out_dir.join(format!("{name}.wasm"));
         println!("cargo:rerun-if-changed={}", src.display());
 
         let status = Command::new(rustc)

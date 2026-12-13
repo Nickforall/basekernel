@@ -14,7 +14,7 @@ A from-scratch hobby kernel for 64-bit ARM, written in Rust with hand-written as
 | Boot | `qemu -kernel kernel.elf`, no bootloader | QEMU loads the ELF and jumps to `_start` |
 | Console | PL011 UART at `0x0900_0000`, `-nographic` | Serial in the terminal |
 | Exit and tests | Semihosting `SYS_EXIT` (`-semihosting`) | Lets a test end QEMU with an exit code |
-| Choosing a test | `-append test=NAME`, read with semihosting `SYS_GET_CMDLINE` | One kernel binary serves every test; no feature flags or rebuilds |
+| Choosing a test | `-append test=NAME`, read with semihosting `SYS_GET_CMDLINE`, in a test kernel built with `--features selftest` | One test kernel serves every test, so no rebuild per test; the shipping kernel (`cargo build`) holds no test code, test apps or test files, and ignores `test=` (changed 2026-12-13, see log.md) |
 | Kernel address space | Everything at physical + `0xFFFF_0000_0000_0000`: the kernel image, all of RAM, the devices. Lower half empty until M6 | One translation (`mm::phys_to_virt`); the image is part of the RAM mapping |
 | Boot page tables | Two static 1 GB blocks in boot.S's rodata; Rust then builds 4 KB-page tables and switches with break-before-make | Rust holds absolute upper-half addresses, so it must not run before the MMU is on |
 | Kernel heap | Fixed 4 MiB after the kernel image; first-fit free list that merges neighbours | Smallest allocator that reuses memory; growth can come later |
@@ -57,12 +57,15 @@ basekernel/
   Cargo.toml
   .cargo/config.toml   target, linker script, QEMU as the cargo runner
   rust-toolchain.toml  pins the toolchain (1.98.0) and target
-  build.rs             passes linker.ld to the linker, relinks when it changes
+  build.rs             passes linker.ld to the linker; builds wasmrt and the .wasm apps
+                       (user/tests/ only with --features selftest)
   linker.ld
   src/
-    main.rs            kmain, main loop, panic handler
+    main.rs            kmain, panic handler
     interrupts.rs      GIC setup and IRQ dispatch
-    selftest.rs        boot-time tests chosen with -append test=NAME
+    selftest/          test kernel only (--features selftest): boot-time tests chosen with
+                       -append test=NAME (mod.rs), M6 assembly test programs (programs.rs/.S),
+                       test apps and test data (fixtures.rs)
     platform.rs        memory map addresses and interrupt IDs, as constants
     console.rs         print!/println! on UART0
     sync.rs            SpinLock
@@ -73,8 +76,13 @@ basekernel/
     sched/             mod.rs (run queues, spawn/yield/sleep/exit/join, preemption), thread.rs
     process/           mod.rs (AddressSpace, Process, capability table, spawn/wait)
     syscall/           mod.rs (SVC dispatch, write/exit/yield/getpid/sleep, user copy)
-    user/              userspace programs (M6 pure assembly; M7 WASM runtime + .wasm apps)
-  scripts/test.sh      boots QEMU headless, checks serial output and exit code
+    fs/                the built-in read-only file system: what ships (sh.wasm, hello.wasm, readme.txt)
+  user/
+    wasmrt/            the EL0 WASM interpreter, shared by every process
+    apps/              shipped .wasm apps, and sdk.rs, which every app includes
+    tests/             .wasm apps only the tests run, built only with --features selftest
+  scripts/test.sh      builds both kernels, boots QEMU headless, checks serial output and exit code,
+                       and checks that the shipping kernel holds no test code
 ```
 
 ## Milestones

@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(dead_code)]
 
-include!("sdk.rs");
+include!("../apps/sdk.rs");
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> i32 {

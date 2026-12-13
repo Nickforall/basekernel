@@ -6,6 +6,13 @@ edition = "2024"
 # No dependencies, on purpose. See AGENTS.md.
 [dependencies]
 
+[features]
+# Builds the test kernel: the boot-time tests in src/selftest/ (chosen with
+# `-append test=NAME`) and the EL0 test apps in user/tests/. scripts/test.sh
+# turns it on. `cargo build` and `cargo run` leave it off, and that shipping
+# kernel holds no test code or test files.
+selftest = []
+
 [[bin]]
 name = "basekernel"
 path = "src/main.rs"

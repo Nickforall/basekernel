@@ -1,7 +1,7 @@
 #![no_std]
 #![allow(dead_code)]
 
-include!("sdk.rs");
+include!("../apps/sdk.rs");
 
 /// How long a hog keeps its thread. `test=proc_exhaust` needs every hog
 /// still alive when `storm.wasm` reaches the thread limit.

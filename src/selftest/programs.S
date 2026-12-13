@@ -6,7 +6,7 @@
 // USER_TEXT (r-x, PXN=1, nG=1). Each program is self-contained and uses only
 // PC-relative addressing and fixed user virtual addresses.
 //
-// This file is a Rust format string (via global_asm! in src/user/mod.rs):
+// This file is a Rust format string (via global_asm! in programs.rs):
 // constants in single braces come from Rust, and literal braces are doubled.
 
     .section .rodata.user_progs, "a"

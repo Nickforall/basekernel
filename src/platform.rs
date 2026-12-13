@@ -33,6 +33,7 @@ pub const UART0_CLOCK_HZ: u32 = 24_000_000;
 /// between the virtio-mmio slots (from 0x0a00_0000) and the platform bus at
 /// 0x0c00_0000, and the kernel maps nothing there. The fault tests write to
 /// its virtual alias.
+#[cfg(feature = "selftest")]
 pub const UNASSIGNED_ADDR: usize = 0x0b00_0000;
 
 /// Start of RAM. Its size comes from the device tree.
@@ -55,10 +56,12 @@ pub const USER_ADDR_LIMIT: usize = 1 << 48;
 
 /// Base virtual address for user code (.text, mapped r-x, PXN=1). Leaves the
 /// first 4 MiB unmapped so null-pointer and small-offset dereferences fault.
+#[cfg(feature = "selftest")]
 pub const USER_CODE_BASE: usize = 0x0000_0000_0040_0000;
 
 /// Base virtual address for a user process's read-write data pages (rw-,
 /// UXN=1, PXN=1).
+#[cfg(feature = "selftest")]
 pub const USER_DATA_BASE: usize = 0x0000_0000_0080_0000;
 
 /// Initial top of a user process's stack (SP_EL0, 16-byte aligned). The page
@@ -66,6 +69,7 @@ pub const USER_DATA_BASE: usize = 0x0000_0000_0080_0000;
 /// guard page.
 pub const USER_STACK_TOP: usize = 0x0000_0000_1000_0000;
 /// Number of 4 KB pages mapped for each M6 assembly test process's stack (16 KiB).
+#[cfg(feature = "selftest")]
 pub const USER_STACK_PAGES: usize = 4;
 /// Number of 4 KB pages mapped for each WASM runtime process's EL0 stack (32 KiB).
 pub const USER_WASM_STACK_PAGES: usize = 8;

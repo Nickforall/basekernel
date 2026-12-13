@@ -52,6 +52,7 @@ pub fn ticks() -> u64 {
 
 /// The tick counter itself, for code that must read it without a function
 /// call (the preemption test's assembly loop).
+#[cfg(feature = "selftest")]
 pub fn tick_counter() -> &'static AtomicU64 {
     &TICKS
 }

@@ -12,6 +12,7 @@
 use core::arch::naked_asm;
 
 /// SYS_GET_CMDLINE: copy the command line into a buffer.
+#[cfg(feature = "selftest")]
 const SYS_GET_CMDLINE: u32 = 0x15;
 /// SYS_EXIT: stop the program, here QEMU itself.
 const SYS_EXIT: u32 = 0x18;
@@ -57,6 +58,7 @@ pub fn exit(code: u32) -> ! {
 /// Copies the command line into `buf` and returns it. QEMU builds it from the
 /// kernel path followed by the `-append` text. Returns `None` if it does not
 /// fit or QEMU reports an error.
+#[cfg(feature = "selftest")]
 pub fn command_line(buf: &mut [u8]) -> Option<&str> {
     // SYS_GET_CMDLINE's block is [buffer address, buffer size]. QEMU writes
     // the string and a terminating NUL, then replaces the size with the

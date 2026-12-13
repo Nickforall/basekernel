@@ -2,6 +2,14 @@
 //! `-append test=NAME`; the kernel reads the command line through semihosting.
 //! They run after interrupts are set up, and the kernel exits when they
 //! finish.
+//!
+//! Only the test kernel (`--features selftest`) has this module. Everything
+//! that exists only for a test belongs under it: the M6 assembly programs in
+//! `programs`, the test apps and data in `fixtures`. scripts/test.sh checks
+//! that the shipping kernel holds none of it.
+
+mod fixtures;
+mod programs;
 
 use crate::arch::{daif, semihosting};
 use crate::drivers::timer;
@@ -13,7 +21,7 @@ use crate::process::{
 use crate::sched::{self, thread::ThreadId};
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EPERM};
-use crate::{console, fs, platform, user};
+use crate::{console, fs, platform};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -38,7 +46,7 @@ pub fn run_requested() -> bool {
             "panic" => panic!("deliberate panic requested by test=panic"),
             "brk" => brk(),
             "unmapped" => unmapped_write(),
-            "uptime" => crate::main_loop(Some(2)),
+            "uptime" => uptime(2),
             "echo" => echo(),
             "lock" => lock_masks_irqs(),
             "null" => null_read(),
@@ -68,13 +76,28 @@ pub fn run_requested() -> bool {
     ran
 }
 
-/// Waits for one line of input. scripts/test.sh types `hello` and Enter,
-/// and the UART interrupt handler echoes each character as it arrives. This
-/// only waits for the Enter.
+/// Prints the uptime once a second, sleeping in between, until it reaches
+/// `seconds`. scripts/test.sh checks the lines and that they took real time.
+fn uptime(seconds: u64) {
+    let mut now = timer::ticks() / timer::TICK_HZ;
+    while now < seconds {
+        now += 1;
+        sched::sleep_until(now * timer::TICK_HZ);
+        println!("uptime {now}s");
+    }
+}
+
+/// Waits for one line of input. scripts/test.sh types `hello` and Enter.
+/// The UART interrupt handler echoes each character as it arrives and queues
+/// it for console readers; this reads the queue until the Enter.
 fn echo() {
     println!("test=echo: waiting for a line");
-    while !console::take_enter_pressed() {
-        daif::wait_for_interrupt();
+    loop {
+        match console::read_byte() {
+            Some(b'\r') => break,
+            Some(_) => {}
+            None => daif::wait_for_interrupt(),
+        }
     }
 }
 
@@ -462,7 +485,7 @@ fn user_processes() {
     // measure heap usage.
     let warmup = process::spawn(
         "warmup",
-        user::worker(),
+        programs::worker(),
         1,
         CapabilityTable::with_console_write(),
         b'W' as u64,
@@ -491,14 +514,14 @@ fn user_processes() {
 
     let pid_a = process::spawn(
         "worker-A",
-        user::worker(),
+        programs::worker(),
         1,
         CapabilityTable::with_console_write(),
         b'A' as u64,
     );
     let pid_b = process::spawn(
         "worker-B",
-        user::worker(),
+        programs::worker(),
         1,
         CapabilityTable::with_console_write(),
         b'B' as u64,
@@ -528,14 +551,14 @@ fn user_preempt() {
     let preemptions_before = sched::stats().1;
     let p1 = process::spawn(
         "spin-1",
-        user::preempt(),
+        programs::preempt(),
         0,
         CapabilityTable::empty(),
         ITERS,
     );
     let p2 = process::spawn(
         "spin-2",
-        user::preempt(),
+        programs::preempt(),
         0,
         CapabilityTable::empty(),
         ITERS,
@@ -561,7 +584,7 @@ fn user_faults() {
     // Warm up allocator capacities.
     let warmup = process::spawn(
         "warmup",
-        user::worker(),
+        programs::worker(),
         1,
         CapabilityTable::with_console_write(),
         b'W' as u64,
@@ -572,42 +595,42 @@ fn user_faults() {
 
     let healthy = process::spawn(
         "healthy",
-        user::worker(),
+        programs::worker(),
         1,
         CapabilityTable::with_console_write(),
         b'H' as u64,
     );
     let p_kern = process::spawn(
         "touch-kernel",
-        user::touch_kernel(),
+        programs::touch_kernel(),
         0,
         CapabilityTable::empty(),
         0,
     );
     let p_code = process::spawn(
         "write-code",
-        user::write_code(),
+        programs::write_code(),
         0,
         CapabilityTable::empty(),
         0,
     );
     let p_exec = process::spawn(
         "exec-stack",
-        user::exec_stack(),
+        programs::exec_stack(),
         0,
         CapabilityTable::empty(),
         0,
     );
     let p_guard = process::spawn(
         "stack-guard",
-        user::stack_overflow(),
+        programs::stack_overflow(),
         0,
         CapabilityTable::empty(),
         0,
     );
     let p_priv = process::spawn(
         "priv-insn",
-        user::priv_insn(),
+        programs::priv_insn(),
         0,
         CapabilityTable::empty(),
         0,
@@ -684,7 +707,7 @@ fn user_faults() {
 fn user_caps() {
     let p_bad = process::spawn(
         "bad-syscalls",
-        user::bad_syscalls(),
+        programs::bad_syscalls(),
         0,
         CapabilityTable::with_console_write(),
         0,
@@ -694,7 +717,7 @@ fn user_caps() {
     // Process with zero capabilities: write(1, ...) must return EBADF.
     let p_none = process::spawn(
         "no-caps",
-        user::cap_denied(),
+        programs::cap_denied(),
         0,
         CapabilityTable::empty(),
         EBADF as u64,
@@ -710,14 +733,14 @@ fn user_caps() {
             rights: Rights::READ,
         },
     );
-    let p_ro = process::spawn("ro-caps", user::cap_denied(), 0, ro_caps, EPERM as u64);
+    let p_ro = process::spawn("ro-caps", programs::cap_denied(), 0, ro_caps, EPERM as u64);
     assert_eq!(process::wait(p_ro), ExitStatus::Exited(0));
 
     // Direct check of copy_to_user permission enforcement: writing to read-only
     // USER_TEXT or kernel memory must fail; writing to USER_DATA must succeed.
     let mut space = AddressSpace::new(DEFAULT_MAX_FRAMES).unwrap();
     space
-        .map_code(platform::USER_CODE_BASE, user::worker())
+        .map_code(platform::USER_CODE_BASE, programs::worker())
         .unwrap();
     space.map_zeroed_data(platform::USER_DATA_BASE, 1).unwrap();
     assert!(
@@ -749,7 +772,7 @@ fn user_caps() {
 /// `memory.grow` via `SYS_MEM_GROW`, and zero frame/heap leaks on exit.
 fn wasm_hello() {
     let hello = fs::find("hello.wasm").expect("hello.wasm missing");
-    let compute = fs::find("compute.wasm").expect("compute.wasm missing");
+    let compute = fixtures::file("compute.wasm");
 
     // Warm up shared `wasmrt` frames and Vec capacities before measuring.
     let warm = process::spawn_wasm(
@@ -799,7 +822,7 @@ fn wasm_hello() {
 /// delegation/attenuation across `SYS_SPAWN` + `SYS_WAIT` (`spawner.wasm` ->
 /// `child.wasm` with `secret.txt` withheld).
 fn wasm_caps() {
-    let reader = fs::find("reader.wasm").expect("reader.wasm missing");
+    let reader = fixtures::file("reader.wasm");
     let readme = fs::find("readme.txt").expect("readme.txt missing");
 
     let mut reader_caps = CapabilityTable::with_console_write();
@@ -817,9 +840,9 @@ fn wasm_caps() {
         process::spawn_wasm(reader.name, reader.data, reader_caps).expect("spawn reader");
     assert_eq!(process::wait(p_reader), ExitStatus::Exited(0));
 
-    let spawner = fs::find("spawner.wasm").expect("spawner.wasm missing");
-    let child = fs::find("child.wasm").expect("child.wasm missing");
-    let secret = fs::find("secret.txt").expect("secret.txt missing");
+    let spawner = fixtures::file("spawner.wasm");
+    let child = fixtures::file("child.wasm");
+    let secret = fixtures::file("secret.txt");
 
     let mut spawner_caps = CapabilityTable::with_console_write();
     spawner_caps.insert_at(
@@ -857,8 +880,8 @@ fn wasm_caps() {
 /// checks that the kernel's `try_wait` answers an already reaped pid with an
 /// error, which `SYS_WAIT` turns into `ECHILD`.
 fn wasm_delegation() {
-    let delegator = fs::find("delegator.wasm").expect("delegator.wasm missing");
-    let child = fs::find("child.wasm").expect("child.wasm missing");
+    let delegator = fixtures::file("delegator.wasm");
+    let child = fixtures::file("child.wasm");
 
     // Warm up shared runtime frames and Vec capacities before measuring.
     let warm = process::spawn_wasm(
@@ -903,8 +926,8 @@ fn wasm_delegation() {
 /// healthy `hello.wasm` sibling finishes and all frames are reclaimed.
 fn wasm_trap() {
     let hello = fs::find("hello.wasm").expect("hello.wasm missing");
-    let oob = fs::find("oob.wasm").expect("oob.wasm missing");
-    let bad = fs::find("bad.wasm").expect("bad.wasm missing");
+    let oob = fixtures::file("oob.wasm");
+    let bad = fixtures::file("bad.wasm");
 
     // Warm up shared runtime frames.
     let warm = process::spawn_wasm(
@@ -1013,9 +1036,9 @@ fn page_table_out_of_frames() {
 /// started.
 fn proc_exhaust() {
     const STORM_ROOM: usize = 4;
-    let storm = fs::find("storm.wasm").expect("storm.wasm missing");
-    let hog = fs::find("hog.wasm").expect("hog.wasm missing");
-    let child = fs::find("child.wasm").expect("child.wasm missing");
+    let storm = fixtures::file("storm.wasm");
+    let hog = fixtures::file("hog.wasm");
+    let child = fixtures::file("child.wasm");
 
     // Warm up the shared runtime frames before measuring.
     let warm = process::spawn_wasm(
@@ -1152,12 +1175,12 @@ fn wasm_fs() {
         name: "/",
         entries: TEST_ENTRIES,
     };
-    static FS_TEST_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apps/fs_test.wasm"));
+    let fs_test = fixtures::file("fs_test.wasm");
 
     // Warm up shared `wasmrt` frames and process table Vec capacity.
     let warm = process::spawn_wasm(
-        "fs_test.wasm",
-        FS_TEST_WASM,
+        fs_test.name,
+        fs_test.data,
         CapabilityTable::with_console_write(),
     )
     .expect("spawn warmup fs_test.wasm");
@@ -1182,14 +1205,13 @@ fn wasm_fs() {
             rights: Rights::EXEC,
         },
     );
-    let p_full =
-        process::spawn_wasm("fs_test.wasm", FS_TEST_WASM, caps).expect("spawn fs_test full");
+    let p_full = process::spawn_wasm(fs_test.name, fs_test.data, caps).expect("spawn fs_test full");
     assert_eq!(process::wait(p_full), ExitStatus::Exited(0));
 
     // Run 2: without CAP_ROOT_DIR, every top-level fs call must return BadDescriptor.
     let p_noroot = process::spawn_wasm(
-        "fs_test.wasm",
-        FS_TEST_WASM,
+        fs_test.name,
+        fs_test.data,
         CapabilityTable::with_console_write(),
     )
     .expect("spawn fs_test no-root");

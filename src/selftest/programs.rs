@@ -1,8 +1,8 @@
-//! Built-in userspace programs.
-//!
-//! For M6 these are pure-assembly EL0 programs in `programs.S`, assembled into
-//! read-only kernel data and copied into each process's own executable pages.
-//! M7 replaces them with a single EL0 WASM runtime and `.wasm` applications.
+//! The M6 test programs: pure-assembly EL0 programs in `programs.S`,
+//! assembled into read-only kernel data and copied into each process's own
+//! executable pages by `process::spawn`. Since M7 real userland is `.wasm`;
+//! these stay because they test the EL0 boundary below the WASM runtime
+//! (register clearing, faults, raw syscall arguments).
 
 use crate::mm::PAGE_SIZE;
 use crate::platform::{
