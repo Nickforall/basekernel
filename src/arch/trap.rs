@@ -86,7 +86,9 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame, slot: u64) {
     // SCHEDULER's lock, so reading the process's pid/name here cannot deadlock.
     let mut out = console::unlocked();
     let _ = report(&mut out, frame, slot, esr, far);
-    if let Some((pid, name)) = crate::sched::current_process_info() {
+    if let Some(proc) = crate::sched::current_process() {
+        let pid = proc.pid;
+        let name = proc.name.as_ref();
         let class = exception_class(esr);
         let far_valid = matches!(
             class,

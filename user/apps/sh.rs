@@ -74,14 +74,85 @@ pub extern "C" fn _start() -> i32 {
                 print("\n");
             }
             "ls" => {
-                for entry in fs::read_dir("/").unwrap() {
-                    if let Ok(entry) = entry {
-                        print(entry.file_name());
-                        if entry.file_type().is_dir() {
-                            print("/");
+                let path = cmd.args.first().copied().unwrap_or("/");
+                match fs::read_dir(path) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            if let Ok(entry) = entry {
+                                print(entry.file_name());
+                                if entry.file_type().is_dir() {
+                                    print("/");
+                                }
+                                print("\n");
+                            }
                         }
+                    }
+                    Err(err) => {
+                        print("ls: ");
+                        print(err.as_str());
                         print("\n");
                     }
+                }
+            }
+            "cat" => {
+                let Some(&path) = cmd.args.first() else {
+                    print("cat: missing path\n");
+                    continue;
+                };
+                match fs::read_to_string(path) {
+                    Ok(contents) => {
+                        print(&contents);
+                        if !contents.ends_with('\n') {
+                            print("\n");
+                        }
+                    }
+                    Err(err) => {
+                        print("cat: ");
+                        print(err.as_str());
+                        print("\n");
+                    }
+                }
+            }
+            "write" => {
+                if cmd.args.len() < 2 {
+                    print("write: usage: write <path> <text...>\n");
+                    continue;
+                }
+                let path = cmd.args[0];
+                let mut body = String::new();
+                for (i, part) in cmd.args[1..].iter().enumerate() {
+                    if i > 0 {
+                        body.push(' ');
+                    }
+                    body.push_str(part);
+                }
+                body.push('\n');
+                if let Err(err) = fs::write(path, body.as_bytes()) {
+                    print("write: ");
+                    print(err.as_str());
+                    print("\n");
+                }
+            }
+            "mkdir" => {
+                let Some(&path) = cmd.args.first() else {
+                    print("mkdir: missing path\n");
+                    continue;
+                };
+                if let Err(err) = fs::create_dir(path) {
+                    print("mkdir: ");
+                    print(err.as_str());
+                    print("\n");
+                }
+            }
+            "rm" => {
+                let Some(&path) = cmd.args.first() else {
+                    print("rm: missing path\n");
+                    continue;
+                };
+                if let Err(err) = fs::remove(path) {
+                    print("rm: ");
+                    print(err.as_str());
+                    print("\n");
                 }
             }
             "run" => {

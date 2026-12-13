@@ -25,6 +25,7 @@ use crate::drivers::timer;
 use crate::mm::{self, paging};
 use crate::process::{Pid, Process};
 use crate::sync::SpinLock;
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -101,7 +102,7 @@ pub fn init() {
     THREADS.fetch_add(1, Ordering::Relaxed);
     let boot = Box::new(Thread {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        name: "boot",
+        name: Cow::Borrowed("boot"),
         state: State::Running,
         // Filled in by the first switch away from it.
         context: Context::default(),
@@ -144,14 +145,14 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, f: F) -> ThreadId
 /// records exist, or if the heap has no room for the stack, so that
 /// `SYS_SPAWN` can return `ENOMEM`. On failure `process` is dropped.
 pub fn spawn_user(
-    name: &'static str,
+    name: impl Into<Cow<'static, str>>,
     process: Arc<Process>,
     pc: u64,
     sp: u64,
     arg0: u64,
 ) -> Result<ThreadId, &'static str> {
     let thread = new_thread(
-        name,
+        name.into(),
         Start::User { pc, sp, arg0 },
         Some(process),
         MAX_THREADS,
@@ -189,20 +190,11 @@ pub fn current_pid() -> Option<Pid> {
         .and_then(|t| t.process.as_ref().map(|p| p.pid))
 }
 
-/// Returns `(pid, name)` of the currently running user process.
-pub fn current_process_info() -> Option<(Pid, &'static str)> {
-    SCHEDULER
-        .lock()
-        .current
-        .as_ref()
-        .and_then(|t| t.process.as_ref().map(|p| (p.pid, p.name)))
-}
-
 /// A Ready thread whose first switch-in starts `start` on a fresh stack.
 /// Fails if `limit` thread records already exist or the heap has no room
 /// for the stack.
 fn new_thread(
-    name: &'static str,
+    name: impl Into<Cow<'static, str>>,
     start: Start,
     process: Option<Arc<Process>>,
     limit: usize,
@@ -227,7 +219,7 @@ fn new_thread(
     context.sp = stack.top() as u64;
     Ok(Box::new(Thread {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        name,
+        name: name.into(),
         state: State::Ready,
         context,
         stack: Some(stack),

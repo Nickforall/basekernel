@@ -68,6 +68,8 @@ pub fn run_requested() -> bool {
             "page_oom" => page_table_out_of_frames(),
             "proc_exhaust" => proc_exhaust(),
             "wasm_fs" => wasm_fs(),
+            "fat_kernel" => fat_kernel(),
+            "wasm_fat" => wasm_fat(),
             "shell" => wasm_shell(),
             _ => panic!("unknown test: {name}"),
         }
@@ -829,10 +831,7 @@ fn wasm_caps() {
     reader_caps.insert_at(
         2,
         Capability {
-            resource: Resource::File {
-                name: readme.name,
-                data: readme.data,
-            },
+            resource: Resource::File(fs::static_file(readme)),
             rights: Rights::READ,
         },
     );
@@ -848,20 +847,14 @@ fn wasm_caps() {
     spawner_caps.insert_at(
         2,
         Capability {
-            resource: Resource::File {
-                name: child.name,
-                data: child.data,
-            },
+            resource: Resource::File(fs::static_file(child)),
             rights: Rights::EXEC,
         },
     );
     spawner_caps.insert_at(
         3,
         Capability {
-            resource: Resource::File {
-                name: secret.name,
-                data: secret.data,
-            },
+            resource: Resource::File(fs::static_file(secret)),
             rights: Rights::READ,
         },
     );
@@ -896,10 +889,7 @@ fn wasm_delegation() {
     delegator_caps.insert_at(
         2,
         Capability {
-            resource: Resource::File {
-                name: child.name,
-                data: child.data,
-            },
+            resource: Resource::File(fs::static_file(child)),
             rights: Rights::EXEC,
         },
     );
@@ -1058,10 +1048,7 @@ fn proc_exhaust() {
         storm_caps.insert_at(
             slot,
             Capability {
-                resource: Resource::File {
-                    name: file.name,
-                    data: file.data,
-                },
+                resource: Resource::File(fs::static_file(file)),
                 rights: Rights::EXEC,
             },
         );
@@ -1194,14 +1181,14 @@ fn wasm_fs() {
     caps.insert_at(
         CAP_ROOT_DIR,
         Capability {
-            resource: Resource::Directory(&TEST_ROOT),
+            resource: Resource::Directory(fs::static_dir(&TEST_ROOT)),
             rights: Rights::READ.union(Rights::EXEC),
         },
     );
     caps.insert_at(
         3,
         Capability {
-            resource: Resource::Directory(&TEST_ROOT),
+            resource: Resource::Directory(fs::static_dir(&TEST_ROOT)),
             rights: Rights::EXEC,
         },
     );
@@ -1238,4 +1225,352 @@ fn wasm_shell() {
     .expect("spawn sh.wasm");
     assert_eq!(process::wait(pid), ExitStatus::Exited(0));
     println!("test=shell: sh.wasm exited cleanly");
+}
+
+/// Exercises the FAT16 and FAT32 read-write adapter directly from EL1:
+/// - FAT16 (1 sector/cluster), FAT16 (2 sectors/cluster), and FAT32 (1 sector/cluster)
+/// - Multi-cluster reads/writes, sparse gap zeroing, truncate (shrink/grow/zero)
+/// - Nested subdirectories, multi-sector directory growth, non-empty rmdir refusal
+/// - 8.3 short-name validation and case-insensitive lookup
+/// - Stale handle detection after unlink + slot reuse
+/// - MBR partition-table auto-detection, FAT12 rejection, read-only enforcement
+/// - FAT mirror consistency (FAT1 == FAT2), zero cluster leaks, zero heap leaks
+fn fat_kernel() {
+    use crate::fs::block::{BlockDevice, RamDisk, SECTOR_SIZE};
+    use crate::fs::fat::{FatError, FatFs, FatType, format_fat};
+    use crate::fs::{DirNode, FsError, Node};
+
+    fn exercise_volume(fat_type: FatType, sectors: u64, expected_spc: u32) {
+        let mut disk = RamDisk::new(sectors);
+        format_fat(&mut disk, fat_type, b"TESTDISK   ").expect("format_fat failed");
+        assert!(
+            disk.allocated_sectors() <= 16,
+            "sparse ramdisk allocated too many sectors on format: {}",
+            disk.allocated_sectors()
+        );
+        let fat = FatFs::mount(Box::new(disk)).expect("FatFs::mount failed");
+        assert_eq!(fat.fat_type(), fat_type);
+        assert_eq!(fat.cluster_size(), expected_spc * SECTOR_SIZE as u32);
+        assert!(fat.cluster_count() >= 4085);
+
+        let free_before = fat.free_cluster_count().expect("free_cluster_count");
+        let root = fat.root_dir();
+
+        // Invalid 8.3 names must be rejected.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "toolongname.txt",
+            "prog.wasm",
+            "a.b.c",
+            "has space.txt",
+            ".dot",
+            "trail.",
+        ] {
+            assert_eq!(
+                root.create_file(bad).err(),
+                Some(FsError::InvalidName),
+                "expected InvalidName for {bad:?}"
+            );
+        }
+
+        // Create, write, case-insensitive lookup, read back.
+        let f = root.create_file("hello.txt").expect("create hello.txt");
+        assert_eq!(root.create_file("HELLO.TXT").err(), Some(FsError::AlreadyExists));
+        assert_eq!(f.write_at(0, b"hello FAT!").expect("write"), 10);
+        assert_eq!(f.size().expect("size"), 10);
+
+        let Node::File(f2) = root.open("HeLLo.TxT").expect("case-insensitive open") else {
+            panic!("expected file");
+        };
+        let mut buf = [0u8; 32];
+        let n = f2.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"hello FAT!");
+        assert_eq!(f2.read_at(10, &mut buf).expect("eof read"), 0);
+        drop((f, f2));
+
+        // Multi-cluster file write, offset read, shrink/grow/zero truncate.
+        let big = root.create_file("big.bin").expect("create big.bin");
+        let big_len = (fat.cluster_size() as usize) * 5 + 333;
+        let mut pattern = Vec::with_capacity(big_len);
+        for i in 0..big_len {
+            pattern.push(((i * 41 + 19) & 0xff) as u8);
+        }
+        assert_eq!(big.write_at(0, &pattern).expect("write big"), big_len);
+        assert_eq!(big.size().expect("big size") as usize, big_len);
+        let mut readback = alloc::vec![0u8; big_len];
+        let mut off = 0;
+        while off < big_len {
+            let chunk = (big_len - off).min(777);
+            let got = big.read_at(off, &mut readback[off..off + chunk]).expect("chunk read");
+            assert_eq!(got, chunk);
+            off += got;
+        }
+        assert_eq!(readback, pattern);
+
+        // Shrink truncate, verify contents + cluster reclamation.
+        let free_with_big = fat.free_cluster_count().expect("free_with_big");
+        assert!(free_with_big < free_before);
+        big.truncate(100).expect("truncate shrink");
+        assert_eq!(big.size().expect("size after shrink"), 100);
+        let mut head = [0u8; 100];
+        assert_eq!(big.read_at(0, &mut head).expect("read head"), 100);
+        assert_eq!(&head[..], &pattern[..100]);
+        assert!(fat.free_cluster_count().expect("free after shrink") > free_with_big);
+
+        // Extend truncate must zero-fill newly extended region.
+        let ext_len = fat.cluster_size() + 200;
+        big.truncate(ext_len).expect("truncate extend");
+        assert_eq!(big.size().expect("size after extend"), ext_len);
+        let mut ext_buf = alloc::vec![0xAAu8; ext_len as usize];
+        assert_eq!(big.read_at(0, &mut ext_buf).expect("read ext") as u32, ext_len);
+        assert_eq!(&ext_buf[..100], &pattern[..100]);
+        assert!(ext_buf[100..].iter().all(|&b| b == 0), "extend did not zero-fill");
+
+        // Truncate to 0 releases every cluster of the file.
+        big.truncate(0).expect("truncate zero");
+        assert_eq!(big.size().expect("size zero"), 0);
+        drop(big);
+
+        // Sparse write past EOF zeroes gap inside old cluster and across new clusters.
+        let gap = root.create_file("gap.dat").expect("create gap.dat");
+        assert_eq!(gap.write_at(0, b"AB").expect("write gap head"), 2);
+        let far = fat.cluster_size() as usize + 123;
+        assert_eq!(gap.write_at(far, b"CD").expect("write gap tail"), 2);
+        let mut gap_buf = alloc::vec![0x55u8; far + 2];
+        assert_eq!(gap.read_at(0, &mut gap_buf).expect("read gap"), far + 2);
+        assert_eq!(&gap_buf[..2], b"AB");
+        assert!(gap_buf[2..far].iter().all(|&b| b == 0), "sparse gap not zeroed");
+        assert_eq!(&gap_buf[far..far + 2], b"CD");
+        drop(gap);
+
+        // Nested subdirectories + multi-sector directory growth (> 16 entries).
+        root.create_dir("docs").expect("mkdir docs");
+        let Node::Directory(docs) = root.open("DOCS").expect("open DOCS") else {
+            panic!("expected dir");
+        };
+        docs.create_dir("deep").expect("mkdir deep");
+        let Node::Directory(deep) = docs.open("deep").expect("open deep") else {
+            panic!("expected dir");
+        };
+        for i in 0..24u32 {
+            let name = format!("f{i}.txt");
+            let file = deep.create_file(&name).expect("create in deep");
+            let payload = format!("item-{i}");
+            assert_eq!(file.write_at(0, payload.as_bytes()).expect("write deep"), payload.len());
+        }
+        assert_eq!(deep.entry_count().expect("deep count"), 24);
+        assert_eq!(docs.remove("deep").err(), Some(FsError::NotEmpty));
+
+        // Verify listing exposes no `.` or `..` entries.
+        let mut seen = 0u32;
+        while let Some(info) = deep.readdir(seen as usize).expect("readdir deep") {
+            assert!(info.name != "." && info.name != "..");
+            seen += 1;
+        }
+        assert_eq!(seen, 24);
+
+        // Clean up deep files and subdirectories.
+        for i in 0..24u32 {
+            let name = format!("f{i}.txt");
+            deep.remove(&name).expect("remove in deep");
+        }
+        assert_eq!(deep.entry_count().expect("deep empty"), 0);
+        drop(deep);
+        docs.remove("deep").expect("rmdir deep");
+        drop(docs);
+        root.remove("docs").expect("rmdir docs");
+
+        // Stale file handle protection across unlink and slot reuse.
+        let stale = root.create_file("temp.txt").expect("create temp.txt");
+        assert_eq!(stale.write_at(0, b"secret").expect("write temp"), 6);
+        root.remove("temp.txt").expect("remove temp.txt");
+        assert_eq!(stale.read_at(0, &mut buf).err(), Some(FsError::NotFound));
+        let reused = root.create_file("other.txt").expect("create other.txt");
+        assert_eq!(reused.write_at(0, b"public").expect("write other"), 6);
+        assert_eq!(stale.read_at(0, &mut buf).err(), Some(FsError::NotFound));
+        drop((stale, reused));
+
+        // Remove remaining files and verify zero cluster leaks and intact FAT mirrors.
+        root.remove("hello.txt").expect("rm hello.txt");
+        root.remove("big.bin").expect("rm big.bin");
+        root.remove("gap.dat").expect("rm gap.dat");
+        root.remove("other.txt").expect("rm other.txt");
+        assert_eq!(root.entry_count().expect("root empty"), 0);
+        assert_eq!(
+            fat.free_cluster_count().expect("free_after"),
+            free_before,
+            "clusters leaked on {fat_type:?}"
+        );
+        fat.verify_fat_mirrors()
+            .expect("FAT1 and FAT2 diverged");
+    }
+
+    let heap_before = heap::stats();
+
+    // 1. FAT16 with 1 sector/cluster (4 MiB), FAT16 with 2 sectors/cluster (64 MiB),
+    //    and FAT32 with 1 sector/cluster (~34 MiB).
+    exercise_volume(FatType::Fat16, 8192, 1);
+    exercise_volume(FatType::Fat16, 131_072, 2);
+    exercise_volume(FatType::Fat32, 70_000, 1);
+
+    // 2. MBR partition-table detection: mount a FAT16 partition starting at LBA 64.
+    {
+        const PART_LBA: u64 = 64;
+        const PART_SECS: u64 = 8192;
+        let mut part_disk = RamDisk::new(PART_SECS);
+        format_fat(&mut part_disk, FatType::Fat16, b"MBRPART    ").expect("format mbr part");
+
+        let mut mbr_disk = RamDisk::new(PART_LBA + PART_SECS);
+        let mut mbr = [0u8; SECTOR_SIZE];
+        mbr[446 + 4] = 0x06; // FAT16B partition type
+        mbr[446 + 8..446 + 12].copy_from_slice(&(PART_LBA as u32).to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&(PART_SECS as u32).to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        mbr_disk.write_sector(0, &mbr).expect("write mbr");
+
+        let mut sec = [0u8; SECTOR_SIZE];
+        for lba in 0..PART_SECS {
+            part_disk.read_sector(lba, &mut sec).expect("read part");
+            if sec.iter().any(|&b| b != 0) {
+                mbr_disk
+                    .write_sector(PART_LBA + lba, &sec)
+                    .expect("copy part");
+            }
+        }
+
+        let fat = FatFs::mount(Box::new(mbr_disk)).expect("mount MBR FAT16");
+        assert_eq!(fat.fat_type(), FatType::Fat16);
+        let root = fat.root_dir();
+        let f = root.create_file("mbr.txt").expect("create on mbr");
+        assert_eq!(f.write_at(0, b"mbr-ok").expect("write mbr"), 6);
+        let mut out = [0u8; 6];
+        assert_eq!(f.read_at(0, &mut out).expect("read mbr"), 6);
+        assert_eq!(&out, b"mbr-ok");
+    }
+
+    // 3. Reject empty/invalid BPB, FAT12 volume, and enforce read-only mode.
+    {
+        let empty = RamDisk::from_bytes(&[0u8; SECTOR_SIZE * 4]);
+        assert_eq!(FatFs::mount(Box::new(empty)).err(), Some(FatError::InvalidBpb));
+
+        // Craft a minimal FAT12 BPB (< 4085 clusters) and confirm UnsupportedFat12.
+        let mut fat12_img = alloc::vec![0u8; SECTOR_SIZE * 64];
+        fat12_img[11..13].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+        fat12_img[13] = 1; // 1 sector/cluster
+        fat12_img[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved = 1
+        fat12_img[16] = 2; // 2 FATs
+        fat12_img[17..19].copy_from_slice(&16u16.to_le_bytes()); // 16 root entries
+        fat12_img[19..21].copy_from_slice(&64u16.to_le_bytes()); // 64 sectors total
+        fat12_img[22..24].copy_from_slice(&1u16.to_le_bytes()); // 1 sector/FAT
+        fat12_img[510] = 0x55;
+        fat12_img[511] = 0xAA;
+        let fat12_disk = RamDisk::from_bytes(&fat12_img);
+        assert_eq!(
+            FatFs::mount(Box::new(fat12_disk)).err(),
+            Some(FatError::UnsupportedFat12)
+        );
+
+        // Read-only RamDisk + FatFs::mount_with_mode enforces ReadOnly.
+        let mut ro_disk = RamDisk::new(8192);
+        format_fat(&mut ro_disk, FatType::Fat16, b"READONLY   ").expect("format ro");
+        ro_disk.set_read_only(true);
+        let ro_fat = FatFs::mount_with_mode(Box::new(ro_disk), true).expect("mount ro");
+        let ro_root: alloc::sync::Arc<dyn DirNode> = ro_fat.root_dir();
+        assert!(!ro_root.writable());
+        assert_eq!(ro_root.create_file("x.txt").err(), Some(FsError::ReadOnly));
+        assert_eq!(ro_root.create_dir("d").err(), Some(FsError::ReadOnly));
+    }
+
+    assert_eq!(heap::stats(), heap_before, "heap leaked after fat_kernel");
+    println!(
+        "test=fat_kernel: FAT16/FAT32 read-write, multi-cluster, truncate, MBR, mirrors, and zero leaks verified"
+    );
+}
+
+/// Exercises the FAT adapter from EL0 WASM (`fat_test.wasm`) through the
+/// capability-gated VFS syscalls (`pwrite`, `create`, `mkdir`, `unlink`,
+/// `truncate`, `spawn`), verifying capability attenuation, read-only static
+/// layer refusal (`EROFS`), FAT mirror integrity, and zero frame/heap leaks.
+fn wasm_fat() {
+    use crate::fs::block::RamDisk;
+    use crate::fs::fat::{FatFs, FatType, format_fat};
+    use crate::process::CAP_ROOT_DIR;
+
+    let fat_test = fixtures::file("fat_test.wasm");
+    let hello = fs::find("hello.wasm").expect("hello.wasm missing");
+
+    // Warm up shared `wasmrt` frames and process Vec capacities.
+    let warm = process::spawn_wasm(
+        hello.name,
+        hello.data,
+        CapabilityTable::with_console_write(),
+    )
+    .expect("spawn warmup hello.wasm");
+    assert_eq!(process::wait(warm), ExitStatus::Exited(0));
+
+    let frames_before = FRAMES.lock().free_count();
+    let heap_before = heap::stats();
+
+    {
+        let mut disk = RamDisk::new(8192);
+        format_fat(&mut disk, FatType::Fat16, b"EL0FAT     ").expect("format EL0 FAT16");
+        let fat = FatFs::mount(Box::new(disk)).expect("mount EL0 FAT16");
+        let fat_root = fat.root_dir();
+
+        // Seed `hello.was` (8.3 name) so `fat_test.wasm` can spawn it directly from FAT.
+        let exe_file = fat_root
+            .create_file("hello.was")
+            .expect("create hello.was on FAT");
+        assert_eq!(
+            exe_file.write_at(0, hello.data).expect("write hello.was"),
+            hello.data.len()
+        );
+        drop(exe_file);
+
+        let mut caps = CapabilityTable::with_console_write();
+        caps.insert_at(
+            CAP_ROOT_DIR,
+            Capability {
+                resource: Resource::Directory(alloc::sync::Arc::clone(&fat_root)),
+                rights: Rights::READ.union(Rights::WRITE).union(Rights::EXEC),
+            },
+        );
+        // Same FAT root attenuated to READ-only on slot 3.
+        caps.insert_at(
+            3,
+            Capability {
+                resource: Resource::Directory(fat_root),
+                rights: Rights::READ,
+            },
+        );
+        // Static read-only root given WRITE cap on slot 4: must fail with EROFS.
+        caps.insert_at(
+            4,
+            Capability {
+                resource: Resource::Directory(fs::static_dir(&fs::ROOT_DIRECTORY)),
+                rights: Rights::READ.union(Rights::WRITE),
+            },
+        );
+
+        let pid =
+            process::spawn_wasm(fat_test.name, fat_test.data, caps).expect("spawn fat_test.wasm");
+        assert_eq!(
+            process::wait(pid),
+            ExitStatus::Exited(0),
+            "fat_test.wasm failed"
+        );
+        fat.verify_fat_mirrors()
+            .expect("FAT mirrors diverged after EL0 test");
+    }
+
+    assert_eq!(
+        FRAMES.lock().free_count(),
+        frames_before,
+        "frames leaked after wasm_fat"
+    );
+    assert_eq!(heap::stats(), heap_before, "heap leaked after wasm_fat");
+    println!("test=wasm_fat: EL0 FAT read/write/mkdir/unlink/truncate/spawn and caps verified");
 }

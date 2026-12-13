@@ -408,6 +408,20 @@ expect m7-wasm-fs 0 \
     'hello from wasm \(pid [0-9]+\)' \
     'test=wasm_fs: SDK fs/io APIs, traversal, handle closing, and caps verified'
 
+# Kernel-side FAT16/FAT32 adapter: read-write, multi-cluster, truncate, sparse
+# gap zeroing, nested dirs, MBR detection, FAT12 rejection, mirrors, zero leaks.
+boot m7-fat-kernel virt -append test=fat_kernel
+expect m7-fat-kernel 0 \
+    'test=fat_kernel: FAT16/FAT32 read-write, multi-cluster, truncate, MBR, mirrors, and zero leaks verified'
+
+# EL0 WASM integration over the FAT adapter: pwrite/create/mkdir/unlink/truncate,
+# spawning a .wasm binary stored on FAT, capability attenuation, and EROFS.
+boot m7-wasm-fat virt -append test=wasm_fat
+expect m7-wasm-fat 0 \
+    'hello from wasm \(pid [0-9]+\)' \
+    'fat_test\.wasm: all checks ok' \
+    'test=wasm_fat: EL0 FAT read/write/mkdir/unlink/truncate/spawn and caps verified'
+
 # Interactive WASM shell: typing `ping` returns `pong`, and `exit` ends cleanly.
 boot_typing m7-wasm-shell virt 'ping\rexit\r' -append test=shell
 expect m7-wasm-shell 0 \
@@ -458,6 +472,17 @@ if [ "$listed" = "$SHIPPED" ]; then
 else
     fail ship-ls "ls listed '${listed}', expected '$SHIPPED' (see $OUT/ship-shell.serial)"
 fi
+
+# The shipping kernel mounts a writable FAT16 RAM disk at `/disk`: verify
+# mkdir, write, ls, cat, rm, and that the static root stays read-only.
+boot_typing ship-fat virt \
+    'mkdir /disk/docs\rwrite /disk/docs/hi.txt hello fat shell\rls /disk/docs\rcat /disk/docs/hi.txt\rwrite /nope.txt fail\rrm /disk/docs/hi.txt\rrm /disk/docs\rexit\r'
+expect ship-fat 0 \
+    'basekernel WASM shell' \
+    '(basekernel> )*hi\.txt' \
+    '(basekernel> )*hello fat shell' \
+    '(basekernel> )*write: read-only filesystem' \
+    '(basekernel> )*bye'
 KERNEL=$TEST_KERNEL
 
 if [ "$failures" -ne 0 ]; then

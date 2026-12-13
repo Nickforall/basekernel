@@ -18,6 +18,11 @@ const SYS_UPTIME: u64 = 9;
 const SYS_READDIR: u64 = 10;
 const SYS_OPEN: u64 = 11;
 const SYS_CLOSE: u64 = 12;
+const SYS_PWRITE: u64 = 13;
+const SYS_CREATE: u64 = 14;
+const SYS_MKDIR: u64 = 15;
+const SYS_UNLINK: u64 = 16;
+const SYS_TRUNCATE: u64 = 17;
 
 // Distinct exit codes for WASM traps (128 + kind).
 pub const TRAP_PARSE: i64 = 129;
@@ -97,4 +102,29 @@ pub fn open(dir_handle: u64, name_ptr: usize, name_len: usize, rights: u64) -> i
 pub fn close(handle: u64) -> i64 {
     // SAFETY: SYS_CLOSE has no pointer arguments.
     unsafe { raw_syscall4(SYS_CLOSE, handle, 0, 0, 0) }
+}
+
+pub fn pwrite(handle: u64, offset: usize, ptr: usize, len: usize) -> i64 {
+    // SAFETY: `svc #0` validates `ptr..ptr+len` in EL1 before reading.
+    unsafe { raw_syscall4(SYS_PWRITE, handle, offset as u64, ptr as u64, len as u64) }
+}
+
+pub fn create(dir_handle: u64, name_ptr: usize, name_len: usize, rights: u64) -> i64 {
+    // SAFETY: `svc #0` validates `name_ptr..name_ptr+name_len` in EL1.
+    unsafe { raw_syscall4(SYS_CREATE, dir_handle, name_ptr as u64, name_len as u64, rights) }
+}
+
+pub fn mkdir(dir_handle: u64, name_ptr: usize, name_len: usize) -> i64 {
+    // SAFETY: `svc #0` validates `name_ptr..name_ptr+name_len` in EL1.
+    unsafe { raw_syscall4(SYS_MKDIR, dir_handle, name_ptr as u64, name_len as u64, 0) }
+}
+
+pub fn unlink(dir_handle: u64, name_ptr: usize, name_len: usize) -> i64 {
+    // SAFETY: `svc #0` validates `name_ptr..name_ptr+name_len` in EL1.
+    unsafe { raw_syscall4(SYS_UNLINK, dir_handle, name_ptr as u64, name_len as u64, 0) }
+}
+
+pub fn truncate(handle: u64, new_size: u64) -> i64 {
+    // SAFETY: SYS_TRUNCATE has no pointer arguments.
+    unsafe { raw_syscall4(SYS_TRUNCATE, handle, new_size, 0, 0) }
 }

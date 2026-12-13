@@ -18,13 +18,19 @@ pub const RIGHT_WAIT: u32 = 1 << 3;
 
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
+pub const EIO: i32 = -5;
 pub const EBADF: i32 = -9;
 pub const ECHILD: i32 = -10;
 pub const ENOMEM: i32 = -12;
 pub const EFAULT: i32 = -14;
+pub const EEXIST: i32 = -17;
+pub const EISDIR: i32 = -21;
 pub const EINVAL: i32 = -22;
 pub const EMFILE: i32 = -24;
+pub const ENOSPC: i32 = -28;
+pub const EROFS: i32 = -30;
 pub const ENOSYS: i32 = -38;
+pub const ENOTEMPTY: i32 = -39;
 
 /// Maximum bytes accepted by a single `read` or `write` syscall.
 pub const MAX_IO_LEN: usize = 4096;
@@ -66,6 +72,16 @@ unsafe extern "C" {
     pub fn open(dir: u32, name: *const u8, name_len: usize, rights: u32) -> i32;
     /// Frees `handle`'s slot. Process handles are refused: `wait` on them.
     pub fn close(handle: u32) -> i32;
+    /// Writes `len` bytes from `ptr` to file `handle` starting at byte `offset`.
+    pub fn pwrite(handle: u32, offset: u32, ptr: *const u8, len: usize) -> i32;
+    /// Creates a new empty file `name` inside `dir` and returns its handle with `rights`.
+    pub fn create(dir: u32, name: *const u8, name_len: usize, rights: u32) -> i32;
+    /// Creates a new empty subdirectory `name` inside `dir`.
+    pub fn mkdir(dir: u32, name: *const u8, name_len: usize) -> i32;
+    /// Removes a file or empty subdirectory `name` inside `dir`.
+    pub fn unlink(dir: u32, name: *const u8, name_len: usize) -> i32;
+    /// Resizes file `handle` to `new_size` bytes.
+    pub fn truncate(handle: u32, new_size: u32) -> i32;
 }
 
 pub fn print(s: &str) {
@@ -96,7 +112,10 @@ pub fn print_u64(mut n: u64) {
 // --- Rust-style `io` and capability-based `fs` APIs --------------------------
 
 pub mod io {
-    use super::{EBADF, EFAULT, EINVAL, EMFILE, ENOENT, ENOMEM, ENOSYS, EPERM, String, Vec};
+    use super::{
+        EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOMEM, ENOSPC, ENOSYS,
+        ENOTEMPTY, EPERM, EROFS, String, Vec,
+    };
     use core::fmt;
 
     pub type Result<T> = core::result::Result<T, Error>;
@@ -105,6 +124,7 @@ pub mod io {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ErrorKind {
         NotFound,
+        AlreadyExists,
         PermissionDenied,
         BadDescriptor,
         OutOfMemory,
@@ -114,6 +134,10 @@ pub mod io {
         TooManyOpenFiles,
         NotADirectory,
         IsADirectory,
+        DirectoryNotEmpty,
+        ReadOnlyFilesystem,
+        StorageFull,
+        Io,
         UnexpectedEof,
         Unsupported,
         Other,
@@ -138,12 +162,18 @@ pub mod io {
             let kind = match code {
                 EPERM => ErrorKind::PermissionDenied,
                 ENOENT => ErrorKind::NotFound,
+                EIO => ErrorKind::Io,
                 EBADF => ErrorKind::BadDescriptor,
                 ENOMEM => ErrorKind::OutOfMemory,
                 EFAULT => ErrorKind::InvalidAddress,
+                EEXIST => ErrorKind::AlreadyExists,
+                EISDIR => ErrorKind::IsADirectory,
                 EINVAL => ErrorKind::InvalidInput,
                 EMFILE => ErrorKind::TooManyOpenFiles,
+                ENOSPC => ErrorKind::StorageFull,
+                EROFS => ErrorKind::ReadOnlyFilesystem,
                 ENOSYS => ErrorKind::Unsupported,
+                ENOTEMPTY => ErrorKind::DirectoryNotEmpty,
                 _ => ErrorKind::Other,
             };
             Self {
@@ -163,6 +193,7 @@ pub mod io {
         pub const fn as_str(&self) -> &'static str {
             match self.kind {
                 ErrorKind::NotFound => "entity not found",
+                ErrorKind::AlreadyExists => "entity already exists",
                 ErrorKind::PermissionDenied => "permission denied",
                 ErrorKind::BadDescriptor => "bad capability handle",
                 ErrorKind::OutOfMemory => "out of memory",
@@ -172,6 +203,10 @@ pub mod io {
                 ErrorKind::TooManyOpenFiles => "too many open handles",
                 ErrorKind::NotADirectory => "not a directory",
                 ErrorKind::IsADirectory => "is a directory",
+                ErrorKind::DirectoryNotEmpty => "directory not empty",
+                ErrorKind::ReadOnlyFilesystem => "read-only filesystem",
+                ErrorKind::StorageFull => "no space left on device",
+                ErrorKind::Io => "i/o error",
                 ErrorKind::UnexpectedEof => "failed to fill whole buffer",
                 ErrorKind::Unsupported => "unsupported",
                 ErrorKind::Other => "other error",
@@ -258,14 +293,35 @@ pub mod io {
             self.seek(SeekFrom::Current(0))
         }
     }
+
+    /// Trait for writing bytes to a sink, matching `std::io::Write`.
+    pub trait Write {
+        fn write(&mut self, buf: &[u8]) -> Result<usize>;
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                match self.write(buf) {
+                    Ok(0) => return Err(Error::new(ErrorKind::Io)),
+                    Ok(n) => buf = &buf[n..],
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 pub mod fs {
-    use super::io::{self, Error, ErrorKind, Read, Seek, SeekFrom};
+    use super::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
     use super::{
         CAP_ROOT_DIR, DIRENT_DIR, DIRENT_FILE, DIRENT_HEADER_LEN, EINVAL, ENOENT, EPERM,
-        MAX_IO_LEN, RIGHT_EXEC, RIGHT_READ, RIGHT_WRITE, String, Vec, close, open,
-        read as sys_read, readdir as sys_readdir,
+        MAX_IO_LEN, RIGHT_EXEC, RIGHT_READ, RIGHT_WRITE, String, Vec, close, create as sys_create,
+        mkdir as sys_mkdir, open, pwrite as sys_pwrite, read as sys_read, readdir as sys_readdir,
+        truncate as sys_truncate, unlink as sys_unlink,
     };
 
     /// RAII wrapper for a freshly opened capability slot. Automatically calls
@@ -315,6 +371,29 @@ pub mod fs {
             current = Some(next);
         }
         Ok(current)
+    }
+
+    /// Splits `path` into its parent directory handle (opened with `parent_rights`)
+    /// and the final single entry name. Returns `None` for the handle when the
+    /// parent is `base_handle` itself.
+    fn open_parent<'a>(
+        base_handle: u32,
+        path: &'a str,
+        parent_rights: u32,
+    ) -> io::Result<(Option<OwnedHandle>, &'a str)> {
+        let components: Vec<&'a str> = path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        let Some((&last, parents)) = components.split_last() else {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        };
+        let mut current: Option<OwnedHandle> = None;
+        for &comp in parents {
+            let parent = current.as_ref().map_or(base_handle, |h| h.0);
+            current = Some(open_one(parent, comp, parent_rights)?);
+        }
+        Ok((current, last))
     }
 
     /// Checks whether `handle` refers to a directory capability.
@@ -473,11 +552,19 @@ pub mod fs {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct OpenOptions {
         rights: u32,
+        create: bool,
+        create_new: bool,
+        truncate: bool,
     }
 
     impl OpenOptions {
         pub const fn new() -> Self {
-            Self { rights: 0 }
+            Self {
+                rights: 0,
+                create: false,
+                create_new: false,
+                truncate: false,
+            }
         }
 
         pub fn read(&mut self, enable: bool) -> &mut Self {
@@ -507,6 +594,21 @@ pub mod fs {
             self
         }
 
+        pub fn create(&mut self, enable: bool) -> &mut Self {
+            self.create = enable;
+            self
+        }
+
+        pub fn create_new(&mut self, enable: bool) -> &mut Self {
+            self.create_new = enable;
+            self
+        }
+
+        pub fn truncate(&mut self, enable: bool) -> &mut Self {
+            self.truncate = enable;
+            self
+        }
+
         /// Sets the raw capability rights mask (`RIGHT_READ`, `RIGHT_EXEC`, etc.).
         pub fn rights(&mut self, rights: u32) -> &mut Self {
             self.rights = rights;
@@ -532,6 +634,11 @@ pub mod fs {
         /// Opens a file relative to `CAP_ROOT_DIR` with `RIGHT_READ`.
         pub fn open(path: &str) -> io::Result<Self> {
             Dir::root().open_file(path)
+        }
+
+        /// Creates or truncates a file relative to `CAP_ROOT_DIR` with `RIGHT_WRITE`.
+        pub fn create(path: &str) -> io::Result<Self> {
+            Dir::root().create_file(path)
         }
 
         /// Opens a file relative to `CAP_ROOT_DIR` with `RIGHT_EXEC` (for `spawn`).
@@ -586,11 +693,45 @@ pub mod fs {
                 Ok(ret as usize)
             }
         }
+
+        /// Writes bytes starting at `offset` without moving this file's cursor.
+        pub fn write_at(&self, offset: u32, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let len = buf.len().min(MAX_IO_LEN);
+            // SAFETY: `buf[..len]` is a valid readable slice inside WASM linear memory.
+            let ret = unsafe { sys_pwrite(self.handle, offset, buf.as_ptr(), len) };
+            if ret < 0 {
+                Err(Error::from_raw_os_error(ret))
+            } else {
+                Ok(ret as usize)
+            }
+        }
+
+        /// Truncates or extends this file to `size` bytes.
+        pub fn set_len(&self, size: u32) -> io::Result<()> {
+            // SAFETY: `self.handle` is a valid file capability handle.
+            let ret = unsafe { sys_truncate(self.handle, size) };
+            if ret < 0 {
+                Err(Error::from_raw_os_error(ret))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let n = self.read_at(self.offset, buf)?;
+            self.offset = self.offset.saturating_add(n as u32);
+            Ok(n)
+        }
+    }
+
+    impl Write for File {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.write_at(self.offset, buf)?;
             self.offset = self.offset.saturating_add(n as u32);
             Ok(n)
         }
@@ -697,6 +838,51 @@ pub mod fs {
             if options.rights == 0 {
                 return Err(Error::new(ErrorKind::InvalidInput));
             }
+            if options.create || options.create_new || options.truncate {
+                if path.ends_with('/') {
+                    return Err(Error::new(ErrorKind::IsADirectory));
+                }
+                let parent_rights = options.rights | RIGHT_WRITE;
+                let (parent_owned, last) = open_parent(self.handle, path, parent_rights)?;
+                let parent = parent_owned.as_ref().map_or(self.handle, |h| h.0);
+                let handle = if options.create_new {
+                    // SAFETY: `last` is a valid UTF-8 slice in linear memory.
+                    let ret = unsafe { sys_create(parent, last.as_ptr(), last.len(), options.rights) };
+                    if ret < 0 {
+                        return Err(Error::from_raw_os_error(ret));
+                    }
+                    OwnedHandle(ret as u32)
+                } else {
+                    match open_one(parent, last, options.rights) {
+                        Ok(h) => {
+                            if is_dir_handle(h.0)? {
+                                return Err(Error::new(ErrorKind::IsADirectory));
+                            }
+                            if options.truncate {
+                                // SAFETY: `h.0` is an open file handle.
+                                let tr = unsafe { sys_truncate(h.0, 0) };
+                                if tr < 0 {
+                                    return Err(Error::from_raw_os_error(tr));
+                                }
+                            }
+                            h
+                        }
+                        Err(e) if options.create && e.kind() == ErrorKind::NotFound => {
+                            // SAFETY: `last` is a valid UTF-8 slice in linear memory.
+                            let ret = unsafe {
+                                sys_create(parent, last.as_ptr(), last.len(), options.rights)
+                            };
+                            if ret < 0 {
+                                return Err(Error::from_raw_os_error(ret));
+                            }
+                            OwnedHandle(ret as u32)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                return Ok(File::from_raw_handle(handle.into_raw()));
+            }
+
             let Some(handle) = open_path(self.handle, path, options.rights)? else {
                 return if is_dir_handle(self.handle)? {
                     Err(Error::new(ErrorKind::IsADirectory))
@@ -711,6 +897,45 @@ pub mod fs {
                 return Err(Error::new(ErrorKind::NotADirectory));
             }
             Ok(File::from_raw_handle(handle.into_raw()))
+        }
+
+        /// Creates or truncates a file inside this directory subtree with `RIGHT_WRITE`.
+        pub fn create_file(&self, path: &str) -> io::Result<File> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            self.open_with(path, &opts)
+        }
+
+        /// Creates a new empty subdirectory at `path` inside this directory subtree.
+        pub fn create_dir(&self, path: &str) -> io::Result<()> {
+            let (parent_owned, last) = open_parent(self.handle, path, RIGHT_WRITE)?;
+            let parent = parent_owned.as_ref().map_or(self.handle, |h| h.0);
+            // SAFETY: `last` is a valid UTF-8 slice in linear memory.
+            let ret = unsafe { sys_mkdir(parent, last.as_ptr(), last.len()) };
+            if ret < 0 {
+                Err(Error::from_raw_os_error(ret))
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Removes a file or empty subdirectory at `path` inside this directory subtree.
+        pub fn remove(&self, path: &str) -> io::Result<()> {
+            let (parent_owned, last) = open_parent(self.handle, path, RIGHT_WRITE)?;
+            let parent = parent_owned.as_ref().map_or(self.handle, |h| h.0);
+            // SAFETY: `last` is a valid UTF-8 slice in linear memory.
+            let ret = unsafe { sys_unlink(parent, last.as_ptr(), last.len()) };
+            if ret < 0 {
+                Err(Error::from_raw_os_error(ret))
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Creates or truncates `path` and writes `contents` to it.
+        pub fn write(&self, path: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
+            let mut file = self.create_file(path)?;
+            file.write_all(contents.as_ref())
         }
 
         /// Opens a subdirectory inside this directory subtree with `RIGHT_READ`.
@@ -967,6 +1192,21 @@ pub mod fs {
     /// Checks whether `path` exists relative to `CAP_ROOT_DIR` (`std::fs::exists`).
     pub fn exists(path: &str) -> io::Result<bool> {
         Dir::root().exists(path)
+    }
+
+    /// Creates or truncates `path` and writes `contents` to it (`std::fs::write`).
+    pub fn write(path: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        Dir::root().write(path, contents)
+    }
+
+    /// Creates a new empty directory at `path` (`std::fs::create_dir`).
+    pub fn create_dir(path: &str) -> io::Result<()> {
+        Dir::root().create_dir(path)
+    }
+
+    /// Removes a file or empty directory at `path`.
+    pub fn remove(path: &str) -> io::Result<()> {
+        Dir::root().remove(path)
     }
 }
 

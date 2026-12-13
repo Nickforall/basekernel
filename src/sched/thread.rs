@@ -2,6 +2,7 @@
 
 use crate::process::Process;
 use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use core::mem::offset_of;
 use core::sync::atomic::Ordering;
@@ -103,7 +104,7 @@ pub enum State {
 
 pub struct Thread {
     pub id: ThreadId,
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub state: State,
     pub context: Context,
     /// None for the boot thread, which runs on the boot stack from linker.ld.

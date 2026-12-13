@@ -16,13 +16,13 @@ static CONSOLE: SpinLock<Pl011> = SpinLock::new(
 
 /// Input buffer for the console.
 static INPUT_BUFFER: SpinLock<InputBuffer> = SpinLock::new(InputBuffer {
-    buffer: [0; 128],
+    buffer: [0; 512],
     head: 0,
     tail: 0,
 });
 
 struct InputBuffer {
-    buffer: [u8; 128],
+    buffer: [u8; 512],
     head: usize,
     tail: usize,
 }
@@ -43,40 +43,51 @@ pub fn enable_input() {
 /// `INPUT_BUFFER` for console readers.
 pub fn handle_receive_interrupt() {
     let mut bytes = [0u8; 32];
-    let mut len = 0;
 
-    {
-        let mut uart = CONSOLE.lock();
-        while let Some(byte) = uart.read_byte() {
-            match byte {
-                // Enter sends a carriage return. Echo a newline, which
-                // write_str turns into "\r\n".
-                b'\r' => {
-                    let _ = uart.write_str("\n");
+    loop {
+        let mut len = 0;
+        {
+            let mut uart = CONSOLE.lock();
+            while len < bytes.len() {
+                let Some(byte) = uart.read_byte() else {
+                    uart.clear_receive_interrupts();
+                    break;
+                };
+                match byte {
+                    // Enter sends a carriage return. Echo a newline, which
+                    // write_str turns into "\r\n".
+                    b'\r' => {
+                        let _ = uart.write_str("\n");
+                    }
+                    // Backspace sends DEL (0x7f). Step back, blank the character,
+                    // and step back again.
+                    0x7f => {
+                        let _ = uart.write_str("\x08 \x08");
+                    }
+                    _ => uart.write_byte(byte),
                 }
-                // Backspace sends DEL (0x7f). Step back, blank the character,
-                // and step back again.
-                0x7f => {
-                    let _ = uart.write_str("\x08 \x08");
-                }
-                _ => uart.write_byte(byte),
-            }
-            if len < bytes.len() {
                 bytes[len] = byte;
                 len += 1;
             }
         }
-        uart.clear_receive_interrupts();
-    }
 
-    // Push outside CONSOLE's lock so CONSOLE and INPUT_BUFFER are never nested.
-    let mut input = INPUT_BUFFER.lock();
-    for &byte in &bytes[..len] {
-        let head = input.head;
-        let next_head = (head + 1) % input.buffer.len();
-        if next_head != input.tail {
-            input.buffer[head] = byte;
-            input.head = next_head;
+        if len == 0 {
+            break;
+        }
+
+        // Push outside CONSOLE's lock so CONSOLE and INPUT_BUFFER are never nested.
+        let mut input = INPUT_BUFFER.lock();
+        for &byte in &bytes[..len] {
+            let head = input.head;
+            let next_head = (head + 1) % input.buffer.len();
+            if next_head != input.tail {
+                input.buffer[head] = byte;
+                input.head = next_head;
+            }
+        }
+
+        if len < bytes.len() {
+            break;
         }
     }
 }

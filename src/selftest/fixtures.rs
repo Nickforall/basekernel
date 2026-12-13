@@ -25,6 +25,7 @@ static FILES: &[Entry] = &[
     test_app!("hog"),
     test_app!("storm"),
     test_app!("fs_test"),
+    test_app!("fat_test"),
     Entry::File(FileEntry {
         name: "bad.wasm",
         // Deliberately truncated/corrupt WASM binary to verify EL0 rejects
