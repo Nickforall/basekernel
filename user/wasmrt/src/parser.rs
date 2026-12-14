@@ -306,7 +306,7 @@ impl Module {
 
     fn parse_type_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_TYPES {
+        if count > MAX_TYPES - self.type_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -338,7 +338,7 @@ impl Module {
 
     fn parse_import_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_IMPORTS {
+        if count > MAX_IMPORTS - self.import_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -386,7 +386,7 @@ impl Module {
 
     fn parse_function_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_FUNCS {
+        if count > MAX_FUNCS - self.func_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -436,7 +436,7 @@ impl Module {
 
     fn parse_global_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_GLOBALS {
+        if count > MAX_GLOBALS - self.global_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -457,7 +457,7 @@ impl Module {
 
     fn parse_export_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_EXPORTS {
+        if count > MAX_EXPORTS - self.export_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -479,7 +479,7 @@ impl Module {
 
     fn parse_element_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_ELEM_SEGS {
+        if count > MAX_ELEM_SEGS - self.elem_seg_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -510,7 +510,7 @@ impl Module {
 
     fn parse_code_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_FUNCS {
+        if count > MAX_FUNCS - self.body_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
@@ -546,7 +546,7 @@ impl Module {
 
     fn parse_data_section(&mut self, r: &mut Reader<'_>) -> Result<(), i64> {
         let count = r.read_u32()? as usize;
-        if count > MAX_DATA_SEGS {
+        if count > MAX_DATA_SEGS - self.data_seg_count {
             return Err(TRAP_PARSE);
         }
         for _ in 0..count {
